@@ -1,0 +1,415 @@
+diff --git a/crates/darwin/src/copyfile.rs b/crates/darwin/src/copyfile.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..44aef7300cc689a3c362157d7a83236eca53ab54
+--- /dev/null
++++ b/crates/darwin/src/copyfile.rs
+@@ -0,0 +1,388 @@
++//! `libcopyfile` for hosts without a Darwin one.
++//!
++//! The guest's import names are `copyfile_state_alloc`, `copyfile_state_free`,
++//! `copyfile_state_get` and `fcopyfile`. The bytes-copied state is what Rust's
++//! `std::fs::copy` reads after `fcopyfile`, so it is the important one.
++#![cfg(not(target_os = "macos"))]
++
++use std::ffi::{c_char, c_int, c_void};
++
++// copyfile_flags_t, from <copyfile.h>.
++const COPYFILE_ACL: u32 = 1 << 0;
++const COPYFILE_STAT: u32 = 1 << 1;
++const COPYFILE_XATTR: u32 = 1 << 2;
++const COPYFILE_DATA: u32 = 1 << 3;
++const COPYFILE_RECURSIVE: u32 = 1 << 15;
++const COPYFILE_CHECK: u32 = 1 << 16;
++const COPYFILE_EXCL: u32 = 1 << 17;
++const COPYFILE_NOFOLLOW_SRC: u32 = 1 << 18;
++const COPYFILE_NOFOLLOW_DST: u32 = 1 << 19;
++const COPYFILE_MOVE: u32 = 1 << 20;
++const COPYFILE_UNLINK: u32 = 1 << 21;
++const COPYFILE_PACK: u32 = 1 << 22;
++const COPYFILE_UNPACK: u32 = 1 << 23;
++const COPYFILE_CLONE: u32 = 1 << 24;
++const COPYFILE_CLONE_FORCE: u32 = 1 << 25;
++const COPYFILE_RUN_IN_PLACE: u32 = 1 << 26;
++const COPYFILE_DATA_NOCACHE: u32 = 1 << 27;
++const COPYFILE_STAT_NOCACHE: u32 = 1 << 28;
++const COPYFILE_XATTR_NOCACHE: u32 = 1 << 29;
++const COPYFILE_PRESERVE_ACL: u32 = 1 << 30;
++const COPYFILE_PRESERVE_STAT: u32 = 1 << 31;
++
++const COPYFILE_SECURITY: u32 = COPYFILE_ACL | COPYFILE_STAT;
++const COPYFILE_METADATA: u32 = COPYFILE_SECURITY | COPYFILE_XATTR;
++const COPYFILE_ALL: u32 = COPYFILE_METADATA | COPYFILE_DATA;
++
++const KNOWN_FLAGS: u32 = COPYFILE_ALL
++    | COPYFILE_RECURSIVE
++    | COPYFILE_CHECK
++    | COPYFILE_EXCL
++    | COPYFILE_NOFOLLOW_SRC
++    | COPYFILE_NOFOLLOW_DST
++    | COPYFILE_MOVE
++    | COPYFILE_UNLINK
++    | COPYFILE_PACK
++    | COPYFILE_UNPACK
++    | COPYFILE_CLONE
++    | COPYFILE_CLONE_FORCE
++    | COPYFILE_RUN_IN_PLACE
++    | COPYFILE_DATA_NOCACHE
++    | COPYFILE_STAT_NOCACHE
++    | COPYFILE_XATTR_NOCACHE
++    | COPYFILE_PRESERVE_ACL
++    | COPYFILE_PRESERVE_STAT;
++
++// copyfile_state_get flags.
++const COPYFILE_STATE_SRC_FD: u32 = 0x0001;
++const COPYFILE_STATE_SRC_FILENAME: u32 = 0x0002;
++const COPYFILE_STATE_DST_FD: u32 = 0x0003;
++const COPYFILE_STATE_DST_FILENAME: u32 = 0x0004;
++const COPYFILE_STATE_QUARANTINE: u32 = 0x0005;
++const COPYFILE_STATE_STATUS_CB: u32 = 0x0006;
++const COPYFILE_STATE_STATUS_CTX: u32 = 0x0007;
++const COPYFILE_STATE_COPIED: u32 = 0x0008;
++const COPYFILE_STATE_XATTRNAME: u32 = 0x0009;
++const COPYFILE_STATE_WAS_CLONED: u32 = 0x000a;
++
++/// `struct _copyfile_state`. The guest only holds the pointer.
++#[repr(C)]
++pub struct CopyfileState {
++    src_fd: c_int,
++    dst_fd: c_int,
++    src_name: *const c_char,
++    dst_name: *const c_char,
++    copied: i64,
++    was_cloned: c_int,
++    status_cb: *mut c_void,
++    status_ctx: *mut c_void,
++    xattr_name: *const c_char,
++}
++
++impl Default for CopyfileState {
++    fn default() -> Self {
++        Self {
++            src_fd: -1,
++            dst_fd: -1,
++            src_name: std::ptr::null(),
++            dst_name: std::ptr::null(),
++            copied: 0,
++            was_cloned: 0,
++            status_cb: std::ptr::null_mut(),
++            status_ctx: std::ptr::null_mut(),
++            xattr_name: std::ptr::null(),
++        }
++    }
++}
++
++fn fail(error: c_int) -> c_int {
++    crate::errno::set(error);
++    -1
++}
++
++/// `copyfile_state_t copyfile_state_alloc(void)`
++///
++/// # Safety
++///
++/// The returned pointer must be passed to `copyfile_state_free`.
++pub unsafe extern "C" fn copyfile_state_alloc() -> *mut CopyfileState {
++    Box::into_raw(Box::new(CopyfileState::default()))
++}
++
++/// `int copyfile_state_free(copyfile_state_t state)`
++///
++/// # Safety
++///
++/// `state` is null or a pointer from `copyfile_state_alloc`.
++pub unsafe extern "C" fn copyfile_state_free(state: *mut CopyfileState) -> c_int {
++    if !state.is_null() {
++        // SAFETY: the caller handed back the allocation we made.
++        drop(unsafe { Box::from_raw(state) });
++    }
++    0
++}
++
++/// `int copyfile_state_get(copyfile_state_t state, uint32_t flag, void *dst)`
++///
++/// # Safety
++///
++/// `state` is a live pointer and `dst` points to storage large enough for the
++/// requested value.
++pub unsafe extern "C" fn copyfile_state_get(
++    state: *mut CopyfileState,
++    flag: u32,
++    dst: *mut c_void,
++) -> c_int {
++    if state.is_null() || dst.is_null() {
++        return fail(libc::EFAULT);
++    }
++    // SAFETY: the caller keeps the state alive for this call.
++    let state = unsafe { &mut *state };
++    match flag {
++        COPYFILE_STATE_SRC_FD => unsafe { *(dst as *mut c_int) = state.src_fd },
++        COPYFILE_STATE_DST_FD => unsafe { *(dst as *mut c_int) = state.dst_fd },
++        COPYFILE_STATE_SRC_FILENAME => unsafe { *(dst as *mut *const c_char) = state.src_name },
++        COPYFILE_STATE_DST_FILENAME => unsafe { *(dst as *mut *const c_char) = state.dst_name },
++        COPYFILE_STATE_STATUS_CB => unsafe { *(dst as *mut *mut c_void) = state.status_cb },
++        COPYFILE_STATE_STATUS_CTX => unsafe { *(dst as *mut *mut c_void) = state.status_ctx },
++        COPYFILE_STATE_XATTRNAME => unsafe { *(dst as *mut *const c_char) = state.xattr_name },
++        COPYFILE_STATE_COPIED => unsafe { *(dst as *mut i64) = state.copied },
++        COPYFILE_STATE_WAS_CLONED => unsafe { *(dst as *mut c_int) = state.was_cloned },
++        // FIXME (ACCURACY): there is no host quarantine state to return.
++        COPYFILE_STATE_QUARANTINE => return fail(libc::ENOTSUP),
++        _ => return fail(libc::EINVAL),
++    }
++    0
++}
++
++/// `int fcopyfile(int from_fd, int to_fd, copyfile_state_t state, copyfile_flags_t flags)`
++///
++/// Copies data and the mode/times; ACLs and xattrs have no host equivalent and
++/// are left alone. `COPYFILE_CLONE` falls back to a data copy.
++///
++/// # Safety
++///
++/// Both descriptors are valid, and `state` is null or a live state pointer.
++pub unsafe extern "C" fn fcopyfile(
++    from_fd: c_int,
++    to_fd: c_int,
++    state: *mut CopyfileState,
++    flags: u32,
++) -> c_int {
++    if flags & !KNOWN_FLAGS != 0 {
++        return fail(libc::EINVAL);
++    }
++    if flags & (COPYFILE_RECURSIVE | COPYFILE_PACK | COPYFILE_UNPACK) != 0 {
++        return fail(libc::EINVAL);
++    }
++    if flags & COPYFILE_CLONE_FORCE != 0 {
++        // FIXME (ACCURACY): there is no forced clone primitive on the host.
++        return fail(libc::ENOTSUP);
++    }
++    if from_fd < 0 || to_fd < 0 {
++        return fail(libc::EBADF);
++    }
++
++    let mut from_stat: libc::stat = unsafe { std::mem::zeroed() };
++    let mut to_stat: libc::stat = unsafe { std::mem::zeroed() };
++    // SAFETY: fstat only writes into the stat we provide.
++    if unsafe { libc::fstat(from_fd, &mut from_stat) } != 0 {
++        return fail(
++            std::io::Error::last_os_error()
++                .raw_os_error()
++                .unwrap_or(libc::EIO),
++        );
++    }
++    if unsafe { libc::fstat(to_fd, &mut to_stat) } != 0 {
++        return fail(
++            std::io::Error::last_os_error()
++                .raw_os_error()
++                .unwrap_or(libc::EIO),
++        );
++    }
++    if from_stat.st_dev == to_stat.st_dev && from_stat.st_ino == to_stat.st_ino {
++        return fail(libc::EINVAL);
++    }
++
++    if !state.is_null() {
++        // SAFETY: the caller keeps the state alive for this call.
++        let state = unsafe { &mut *state };
++        state.src_fd = from_fd;
++        state.dst_fd = to_fd;
++        state.copied = 0;
++        state.was_cloned = 0;
++    }
++
++    if flags & COPYFILE_CHECK != 0 {
++        // FIXME (ACCURACY): only the same-inode case is detected; contents and
++        // metadata are not compared the way Darwin's check does.
++        return 1;
++    }
++
++    let mut copied = 0i64;
++    if flags & COPYFILE_DATA != 0 {
++        // SAFETY: valid descriptors; a plain read/write loop owns no handle.
++        if unsafe { libc::lseek(from_fd, 0, libc::SEEK_SET) } < 0 {
++            return fail(
++                std::io::Error::last_os_error()
++                    .raw_os_error()
++                    .unwrap_or(libc::EIO),
++            );
++        }
++        if unsafe { libc::ftruncate(to_fd, 0) } != 0 {
++            return fail(
++                std::io::Error::last_os_error()
++                    .raw_os_error()
++                    .unwrap_or(libc::EIO),
++            );
++        }
++        let mut buffer = [0u8; 64 * 1024];
++        loop {
++            // SAFETY: the buffer is writable for its whole length.
++            let read =
++                unsafe { libc::read(from_fd, buffer.as_mut_ptr().cast::<c_void>(), buffer.len()) };
++            if read < 0 {
++                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
++                    continue;
++                }
++                return fail(
++                    std::io::Error::last_os_error()
++                        .raw_os_error()
++                        .unwrap_or(libc::EIO),
++                );
++            }
++            if read == 0 {
++                break;
++            }
++            let mut written = 0isize;
++            while written < read {
++                // SAFETY: the source slice is inside the buffer.
++                let n = unsafe {
++                    libc::write(
++                        to_fd,
++                        buffer.as_ptr().add(written as usize).cast::<c_void>(),
++                        (read - written) as usize,
++                    )
++                };
++                if n < 0 {
++                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
++                        continue;
++                    }
++                    return fail(
++                        std::io::Error::last_os_error()
++                            .raw_os_error()
++                            .unwrap_or(libc::EIO),
++                    );
++                }
++                written += n;
++            }
++            copied += read as i64;
++        }
++    }
++
++    if flags & COPYFILE_STAT != 0 {
++        // SAFETY: fchmod only changes the descriptor's file.
++        if unsafe { libc::fchmod(to_fd, from_stat.st_mode & 0o7777) } != 0 {
++            return fail(
++                std::io::Error::last_os_error()
++                    .raw_os_error()
++                    .unwrap_or(libc::EIO),
++            );
++        }
++        let times = [
++            libc::timespec {
++                tv_sec: from_stat.st_atime,
++                tv_nsec: from_stat.st_atime_nsec,
++            },
++            libc::timespec {
++                tv_sec: from_stat.st_mtime,
++                tv_nsec: from_stat.st_mtime_nsec,
++            },
++        ];
++        // SAFETY: a valid descriptor and two timespecs.
++        if unsafe { libc::futimens(to_fd, times.as_ptr()) } != 0 {
++            return fail(
++                std::io::Error::last_os_error()
++                    .raw_os_error()
++                    .unwrap_or(libc::EIO),
++            );
++        }
++    }
++
++    if !state.is_null() {
++        // SAFETY: the caller keeps the state alive for this call.
++        unsafe { (*state).copied = copied };
++    }
++
++    // FIXME (ACCURACY): ACLs, xattrs, MOVE/UNLINK, EXCL/NOFOLLOW and the
++    // caching/preservation hints cannot be represented portably; they are
++    // accepted but not applied. Data, mode and times are the parts callers
++    // observe.
++    0
++}
++
++exports::exports! {
++    functions {
++        "copyfile_state_alloc" => copyfile_state_alloc,
++        "copyfile_state_free" => copyfile_state_free,
++        "copyfile_state_get" => copyfile_state_get,
++        "fcopyfile" => fcopyfile,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::{Read, Seek, SeekFrom};
++    use std::os::fd::AsRawFd;
++    use std::os::unix::fs::PermissionsExt;
++
++    #[test]
++    fn copies_data_and_reports_the_byte_count() {
++        let dir = std::env::temp_dir();
++        let from_path = dir.join(format!("rosemary-copyfile-from-{}", std::process::id()));
++        let to_path = dir.join(format!("rosemary-copyfile-to-{}", std::process::id()));
++        std::fs::write(&from_path, b"copy me").unwrap();
++        std::fs::write(&to_path, b"old contents").unwrap();
++        std::fs::set_permissions(&from_path, std::fs::Permissions::from_mode(0o640)).unwrap();
++
++        let from = std::fs::File::open(&from_path).unwrap();
++        let mut to = std::fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .open(&to_path)
++            .unwrap();
++        let state = unsafe { copyfile_state_alloc() };
++        assert!(!state.is_null());
++        assert_eq!(
++            unsafe { fcopyfile(from.as_raw_fd(), to.as_raw_fd(), state, COPYFILE_ALL,) },
++            0
++        );
++
++        let mut copied = 0i64;
++        assert_eq!(
++            unsafe {
++                copyfile_state_get(
++                    state,
++                    COPYFILE_STATE_COPIED,
++                    (&raw mut copied).cast::<c_void>(),
++                )
++            },
++            0
++        );
++        assert_eq!(copied, 7);
++
++        let mut body = String::new();
++        to.seek(SeekFrom::Start(0)).unwrap();
++        to.read_to_string(&mut body).unwrap();
++        assert_eq!(body, "copy me");
++        assert_eq!(
++            std::fs::metadata(&to_path).unwrap().permissions().mode() & 0o777,
++            0o640
++        );
++
++        assert_eq!(unsafe { copyfile_state_free(state) }, 0);
++        let _ = std::fs::remove_file(&from_path);
++        let _ = std::fs::remove_file(&to_path);
++    }
++}
+diff --git a/crates/darwin/src/lib.rs b/crates/darwin/src/lib.rs
+index 451d118ac91899bd6be110bdf4ed0af8ab456d39..2ac2451e9b79174a52cda15b708c94439f0c934b 100644
+--- a/crates/darwin/src/lib.rs
++++ b/crates/darwin/src/lib.rs
+@@ -35,6 +35,8 @@ pub mod bsd;
+ pub mod callback;
+ pub mod clock;
+ mod clonecopy;
++#[cfg(not(target_os = "macos"))]
++mod copyfile;
+ pub mod commoncrypto;
+ #[cfg(not(target_os = "macos"))]
+ pub mod commpage;
+@@ -429,6 +431,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
+     fenv::MODULE,
+     acl::MODULE,
+     filesec::MODULE,
++    copyfile::MODULE,
+     fmtcheck::MODULE,
+     langinfo::MODULE,
+     #[cfg(target_os = "linux")]

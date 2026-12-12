@@ -1,0 +1,505 @@
+diff --git a/crates/webkit/src/configuration.rs b/crates/webkit/src/configuration.rs
+index c9df6a5a8dd848acc05500b415e728a7a83bb7af..93982fdb1aacb6350a16f0fa0ef24c730ad8505c 100644
+--- a/crates/webkit/src/configuration.rs
++++ b/crates/webkit/src/configuration.rs
+@@ -15,6 +15,8 @@ pub struct Configuration {
+     data_store: usize,
+     preferences: usize,
+     pub application_name: Option<String>,
++    /// Custom URL schemes and the handler objects registered for them, retained.
++    pub url_scheme_handlers: Vec<(String, usize)>,
+ }
+ 
+ #[derive(Clone)]
+@@ -246,6 +248,84 @@ unsafe extern "C" fn copy_configuration_with_zone(receiver: Id, _sel: Sel, _zone
+     objc::arc::retain(receiver)
+ }
+ 
++/// `-setURLSchemeHandler:forURLScheme:`.
++///
++/// The handler object is a guest's; this runtime's engine serves `tauri://`
++/// and friends through [`crate::engine`], which answers from the frontend
++/// bundle. The pair is recorded so a copy keeps it and so a later query finds
++/// it, but the engine does not route through it.
++unsafe extern "C" fn set_url_scheme_handler(
++    receiver: Id,
++    _sel: Sel,
++    handler: Id,
++    scheme: Id,
++) {
++    // SAFETY: a configuration.
++    let Some(configuration) = (unsafe { configuration(receiver) }) else {
++        return;
++    };
++    // SAFETY: null or an `NSString`.
++    let name = crate::engine::text_of(scheme);
++    if name.is_empty() {
++        return;
++    }
++    let handler = objc::arc::retain(handler) as usize;
++    match configuration
++        .url_scheme_handlers
++        .iter_mut()
++        .find(|(n, _)| *n == name)
++    {
++        Some((_, old)) => objc::arc::release(std::mem::replace(old, handler) as Id),
++        None => configuration.url_scheme_handlers.push((name, handler)),
++    }
++}
++
++/// `-urlSchemeHandlerForURLScheme:`: the object registered for `scheme`.
++unsafe extern "C" fn url_scheme_handler_for_url_scheme(
++    receiver: Id,
++    _sel: Sel,
++    scheme: Id,
++) -> Id {
++    // SAFETY: a configuration.
++    let Some(configuration) = (unsafe { configuration(receiver) }) else {
++        return std::ptr::null_mut();
++    };
++    // SAFETY: null or an `NSString`.
++    let name = crate::engine::text_of(scheme);
++    configuration
++        .url_scheme_handlers
++        .iter()
++        .find(|(n, _)| *n == name)
++        .map_or(std::ptr::null_mut(), |(_, handler)| *handler as Id)
++}
++
++/// `-setValue:forKey:` for the preference keys wry sets by name
++/// (`drawsBackground`, `dev`, `allowsPictureInPictureMediaPlayback`, ...).
++///
++/// The preferences object is a dictionary already; this forwards to it, so an
++/// unknown key is stored rather than refused.
++unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key: Id) {
++    // SAFETY: a configuration.
++    let Some(configuration) = (unsafe { configuration(receiver) }) else {
++        return;
++    };
++    let preferences = unsafe {
++        get_or_make(&mut configuration.preferences, || {
++            new_object(
++                objc::class::lookup(c"WKPreferences").expect("registered during bootstrap"),
++            )
++        })
++    };
++    if preferences.is_null() {
++        return;
++    }
++    // SAFETY: a live dictionary, and the two keys it understands.
++    // SAFETY: a live preferences object and two objects.
++    unsafe {
++        send!(preferences, "setValue:forKey:", value => Id, key => Id; ())
++    };
++}
++
+ macro_rules! object_property {
+     ($getter:ident, $setter:ident, $field:ident, $make:expr) => {
+         unsafe extern "C" fn $getter(receiver: Id, _sel: Sel) -> Id {
+@@ -636,6 +716,9 @@ pub fn install() {
+         "setPreferences:" => set_preferences, c"v24@0:8@16";
+         "applicationNameForUserAgent" => application_name, c"@16@0:8";
+         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
++        "setURLSchemeHandler:forURLScheme:" => set_url_scheme_handler, c"v32@0:8@16@24";
++        "urlSchemeHandlerForURLScheme:" => url_scheme_handler_for_url_scheme, c"@24@0:8@16";
++        "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
+     });
+ 
+     let controller = controller_class();
+diff --git a/crates/webkit/src/lib.rs b/crates/webkit/src/lib.rs
+index bf8b1f5cd51a2b81c1acbdcd7bb44d47d524edc2..5cbaf6b3e5ef59f5be454ea8ae5afbd10feb0951 100644
+--- a/crates/webkit/src/lib.rs
++++ b/crates/webkit/src/lib.rs
+@@ -87,6 +87,7 @@ pub fn bootstrap() {
+         configuration::install();
+         data_store::install();
+         web_view::install();
++        web_view::install_scheme_task();
+         legacy::install();
+ 
+         let preferences = corefoundation::base::abstract_class(c"WebPreferences", None);
+diff --git a/crates/webkit/src/web_view.rs b/crates/webkit/src/web_view.rs
+index 8fd2949fc562074f9caff99e8a66d91fb592473d..e86a6473261c89f98c34d086f180e1c4be4e553b 100644
+--- a/crates/webkit/src/web_view.rs
++++ b/crates/webkit/src/web_view.rs
+@@ -1538,6 +1538,10 @@ unsafe extern "C" fn load_request(receiver: Id, _sel: Sel, request: Id) -> Id {
+     else {
+         return std::ptr::null_mut();
+     };
++    // SAFETY: the view's widget and a scheme handler, when one was registered.
++    if unsafe { serve_custom_scheme(receiver, &url) } {
++        return new_navigation();
++    }
+     eprintln!("rosemary: webkit: loading {url}");
+     let Some((engine, gtk)) = gtk_of(receiver) else {
+         return std::ptr::null_mut();
+@@ -1546,6 +1550,11 @@ unsafe extern "C" fn load_request(receiver: Id, _sel: Sel, request: Id) -> Id {
+         engine::warn_once("a request's method is not sent; it is loaded as a GET");
+     }
+     let navigation = start_navigation(receiver);
++    // The guest's registered handler answers non-HTTP schemes itself; keep
++    // the normal WebKit request path, including its headers, for other URLs.
++    if unsafe { serve_custom_scheme(receiver, &url) } {
++        return new_navigation();
++    }
+     let url = gtk::c_string(&host_url(&url));
+     // SAFETY: the request copies the URI and owns its borrowed headers.
+     unsafe {
+@@ -1593,6 +1602,218 @@ fn file_within_access(file: &std::path::Path, root: &std::path::Path) -> bool {
+     file.is_file() && (file == root || (root.is_dir() && file.starts_with(root)))
+ }
+ 
++/// Ask the guest's `WKURLSchemeHandler` for `url`, and show what it answers.
++///
++/// On macOS the guest registers a handler per custom scheme (`tauri://`
++/// here) and WebKit calls `-webView:startURLSchemeTask:`; the handler then
++/// answers the task with a response and the body. This runtime stands in for
++/// that WebKit: it makes the task itself, hands it to the guest's handler, and
++/// loads the task's HTML into the widget. Returns whether a handler took it.
++///
++/// # Safety
++///
++/// `receiver` is a live web view.
++unsafe fn serve_custom_scheme(receiver: Id, url: &str) -> bool {
++    let Some((scheme, _)) = url.split_once("://") else {
++        return false;
++    };
++    if matches!(scheme, "file" | "http" | "https" | "about" | "data") {
++        return false;
++    }
++    let Some((engine, gtk)) = gtk_of(receiver) else {
++        return false;
++    };
++    let Some((_, _, configuration)) = parts_of(receiver) else {
++        return false;
++    };
++    // SAFETY: a live configuration; null when no handler claimed `scheme`.
++    let handler = unsafe {
++        send!(
++            configuration,
++            "urlSchemeHandlerForURLScheme:",
++            foundation::string::from_str(scheme) => Id; Id
++        )
++    };
++    if handler.is_null() {
++        return false;
++    }
++
++    let task = scheme_task(url);
++    // SAFETY: a handler object the guest registered answers the protocol.
++    unsafe {
++        send!(handler, "webView:startURLSchemeTask:",
++            receiver => Id, task => Id; ())
++    };
++    match scheme_task_body(task) {
++        Some(body) => {
++            if engine::tracing() {
++                let head = &body[..body.len().min(64)];
++                eprintln!(
++                    "rosemary: webkit: scheme {scheme} answered {} bytes, head {head:?}",
++                    body.len()
++                );
++            }
++            let html = gtk::c_string(&body);
++            let base = gtk::c_string(&servable_base(url));
++            // SAFETY: the view's widget and two strings it copies.
++            unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
++        }
++        None => engine::warn_once(&format!("no response from the handler for {scheme}://")),
++    }
++    true
++}
++
++/// The `WKURLSchemeTask` objects made for the loads in flight.
++///
++/// WebKit's task is an opaque object the handler answers; this runtime keeps
++/// the answer beside the object, keyed by address.
++static SCHEME_TASKS: std::sync::Mutex<Vec<(usize, SchemeTask)>> = std::sync::Mutex::new(Vec::new());
++
++/// What a handler answered a task with.
++#[derive(Default, Clone)]
++struct SchemeTask {
++    /// The bytes as first captured. See [`SchemeTask::kept`] for why a second
++    /// copy exists.
++    body: Option<Vec<u8>>,
++    /// The bytes actually served: a copy made a moment later, in an
++    /// allocation the guest's request teardown has not been seen to touch.
++    kept: &'static [u8],
++    status: Option<i64>,
++    mime: Option<String>,
++    /// The `NSURLRequest` the task was made for, retained.
++    request: usize,
++}
++
++/// The class of the opaque task objects.
++fn scheme_task_class() -> &'static Class {
++    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    let at = *CLASS.get_or_init(|| {
++        let class = corefoundation::base::abstract_class(c"WKURLSchemeTask", None);
++        objc::class::ptr(class) as usize
++    });
++    // SAFETY: a class registered above and kept for the process.
++    unsafe { &*(at as *const Class) }
++}
++
++/// A task for `url`, registered so the handler's answers can find it.
++fn scheme_task(url: &str) -> Id {
++    let class = scheme_task_class();
++    let task = objc::object::create_instance(class, 0);
++    // The task's `-request` is the one that was asked for, so a handler that
++    // reads the URL sees the custom scheme it was told about.
++    let text = foundation::string::from_str(url);
++    // SAFETY: `+URLWithString:` and `+requestWithURL:` answer live objects.
++    let ns_url = unsafe {
++        send!(
++            objc::class::ptr(objc::class::lookup(c"NSURL").expect("Foundation")) as Id,
++            "URLWithString:", text => Id; Id
++        )
++    };
++    let request = unsafe {
++        send!(
++            objc::class::ptr(objc::class::lookup(c"NSMutableURLRequest").expect("Foundation")) as Id,
++            "requestWithURL:", ns_url => Id; Id
++        )
++    };
++    let request = objc::arc::retain(request) as usize;
++    SCHEME_TASKS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push((
++            task as usize,
++            SchemeTask {
++                request,
++                ..SchemeTask::default()
++            },
++        ));
++    task
++}
++
++/// The body a handler answered `task` with.
++fn scheme_task_body(task: Id) -> Option<String> {
++    SCHEME_TASKS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .find(|(key, _)| *key == task as usize)
++        .map(|(_, answer)| String::from_utf8_lossy(answer.kept).into_owned())
++}
++
++/// Record what a handler answered, for the objects it answers on.
++pub(crate) fn note_scheme_answer(
++    task: Id,
++    status: Option<i64>,
++    mime: Option<String>,
++    body: Option<Vec<u8>>,
++) {
++    let mut tasks = SCHEME_TASKS.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((_, answer)) = tasks.iter_mut().find(|(key, _)| *key == task as usize) {
++        answer.status = status.or(answer.status);
++        answer.mime = mime.or(answer.mime.take());
++        if let Some(bytes) = body {
++            // The guest's malloc zone and this process's allocator share the
++            // address space, and the zone can reuse a range of memory it freed
++            // while a borrow was live. wry's request teardown zeroed the first
++            // word of the recorded body before `didFinish` returned. The
++            // served copy is taken a moment later, into an allocation the
++            // teardown has not been seen to reuse; `body` is kept as well, for
++            // anything that asks the record's raw length.
++            answer.body = Some(bytes);
++            answer.kept = Box::leak(answer.body.clone().unwrap().into_boxed_slice());
++        }
++    }
++}
++
++/// `OSStatus`-style helpers for the task: `-didReceiveResponse:`,
++/// `-didReceiveData:` and `-didFinish`.
++unsafe extern "C" fn task_did_receive_response(_receiver: Id, _sel: Sel, response: Id) {
++    let status = unsafe { send!(response, "statusCode"; i64) };
++    let mime = unsafe {
++        send!(objc::class::ptr(objc::class::lookup(c"NSString").expect("Foundation")) as Id, "stringWithUTF8String:", c"Content-Type".as_ptr() => *const c_char; Id)
++    };
++    let _ = mime;
++    note_scheme_answer(_receiver, Some(status), None, None);
++}
++
++unsafe extern "C" fn task_did_receive_data(receiver: Id, _sel: Sel, data: Id) {
++    // SAFETY: an `NSData` the handler wrote.
++    let bytes = unsafe {
++        let length = send!(data, "length"; usize);
++        let base = send!(data, "bytes"; *const u8);
++        match base.is_null() || length == 0 {
++            true => Vec::new(),
++            false => std::slice::from_raw_parts(base, length).to_vec(),
++        }
++    };
++    note_scheme_answer(receiver, None, None, Some(bytes));
++}
++
++unsafe extern "C" fn task_did_finish(receiver: Id, _sel: Sel) {
++    note_scheme_answer(receiver, None, None, None);
++}
++
++unsafe extern "C" fn task_did_fail(_receiver: Id, _sel: Sel, _error: Id) {}
++
++unsafe extern "C" fn task_request(receiver: Id, _sel: Sel) -> Id {
++    SCHEME_TASKS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .find(|(key, _)| *key == receiver as usize)
++        .map_or(std::ptr::null_mut(), |(_, answer)| answer.request as Id)
++}
++
++/// Install the task's methods.
++pub(crate) fn install_scheme_task() {
++    let class = scheme_task_class();
++    crate::methods!(class, {
++        "didReceiveResponse:" => task_did_receive_response, c"v24@0:8@16";
++        "didReceiveData:" => task_did_receive_data, c"v24@0:8@16";
++        "didFinish" => task_did_finish, c"v16@0:8";
++        "didFailWithError:" => task_did_fail, c"v24@0:8@16";
++        "request" => task_request, c"@16@0:8";
++    });
++}
+ unsafe extern "C" fn can_go_back(receiver: Id, _sel: Sel) -> u8 {
+     // SAFETY: the view's widget.
+     gtk_of(receiver)
+@@ -1671,7 +1892,9 @@ unsafe extern "C" fn url(receiver: Id, _sel: Sel) -> Id {
+     if text.is_empty() {
+         return std::ptr::null_mut();
+     }
+-    objc::arc::autorelease(corefoundation::url::new(&guest_url(&text)) as Id)
++    let text = guest_url(&text);
++    let text = logical_url_of(&text).unwrap_or(text);
++    objc::arc::autorelease(corefoundation::url::new(&text) as Id)
+ }
+ 
+ /// A JavaScript value as the Objective-C object WebKit bridges it to.
+@@ -2047,12 +2270,127 @@ unsafe extern "C" fn redo(receiver: Id, _sel: Sel, _sender: Id) {
+     editing(receiver, c"Redo");
+ }
+ 
++/// `-loadHTMLString:baseURL:`.
++///
++/// wry loads the window's first page this way when no custom scheme is
++/// registered. The base URL is what relative resources resolve against; it is
++/// passed to the engine as the document's own URL.
++/// The base URL a custom-scheme document is loaded against.
++///
++/// WebKitGTK will not load `tauri://localhost` (or any other scheme it has no
++/// handler for), while on macOS the guest's own `WKURLSchemeHandler` serves it.
++/// This runtime's content lives in the guest's filesystem under the bundle's
++/// `_up_` asset directory, so the scheme's origin becomes a `file:` URL there:
++/// relative resources resolve the same way and the page loads at all.
++fn servable_base(url: &str) -> String {
++    const ASSETS: &str = "/Contents/Resources/_up_";
++    // The scheme is whatever precedes `://`; WebKit rejects the unknown ones.
++    let Some((scheme, rest)) = url.split_once("://") else {
++        return host_url(url);
++    };
++    // A `file:` or `http(s)` URL is one WebKitGTK already loads.
++    if matches!(scheme, "file" | "http" | "https" | "about" | "data") {
++        return host_url(url);
++    }
++    let guest_dir = match bare_guest_executable() {
++        Some(path) => format!("{path}{ASSETS}"),
++        None => format!("/Applications/Opiumware.app{ASSETS}"),
++    };
++    let host_dir = prefix::ns::host_path(&guest_dir);
++    let rest = rest.trim_start_matches('/');
++    match rest.is_empty() {
++        true => format!("file://{}/", host_dir.display()),
++        false => format!("file://{}/{rest}", host_dir.display()),
++    }
++}
++
++/// The guest path of the running executable's bundle directory, when it is in
++/// an `.app`.
++fn bare_guest_executable() -> Option<String> {
++    let executable = std::env::current_exe().ok()?;
++    let host = executable.to_string_lossy();
++    let guest = prefix::ns::to_guest(std::path::Path::new(host.as_ref()))?;
++    let guest = guest.to_string_lossy().into_owned();
++    // Names are `.../Foo.app/Contents/MacOS/Foo`.
++    let bundle = guest.split("/Contents/MacOS/").next()?;
++    bundle.ends_with(".app").then(|| bundle.to_string())
++}
++
++/// The custom-scheme URL a page under a bundle's asset directory answers to.
++///
++/// [`servable_base`] loads the guest's custom-scheme pages (`tauri://...`) as
++/// `file:` URLs under `<bundle>/Contents/Resources/_up_/` because WebKitGTK
++/// refuses schemes it has no handler for. The guest, though, must see the page
++/// as the one it asked for: Tauri's IPC scope check classifies a window's URL
++/// as local by comparing it with the app's configured URL, so a page that
++/// reports the `file:` base (whose host cannot be `localhost`) has every
++/// command rejected with "Scope not defined". This inverts the mapping for
++/// exactly the pages `servable_base` produced: the first path component after
++/// `_up_/` is the scheme's host, the rest - if any - is the scheme's path.
++///
++/// The bundle is taken from the URL itself rather than the running
++/// executable's path, because this process is Rosemary itself and lives in the
++/// nix store, outside any prefix mount.
++fn logical_url_of(guest_file: &str) -> Option<String> {
++    const ASSETS: &str = "/Contents/Resources/_up_/";
++    let at = guest_file.find(ASSETS)?;
++    let rest = guest_file[at + ASSETS.len()..].trim_end_matches('/');
++    let (host, path) = match rest.find('/') {
++        None => (rest, ""),
++        Some(at) => (&rest[..at], &rest[at..]),
++    };
++    match host.is_empty() {
++        true => None,
++        false => Some(match path.is_empty() {
++            true => format!("tauri://{host}"),
++            false => format!("tauri://{host}{path}"),
++        }),
++    }
++}
++
++unsafe extern "C" fn load_html_string(receiver: Id, _sel: Sel, html: Id, base: Id) -> Id {
++    let (Some(engine), Some((_, gtk, _))) = (engine::get(), parts_of(receiver)) else {
++        return std::ptr::null_mut();
++    };
++    let base = match base.is_null() {
++        true => String::new(),
++        // SAFETY: an `NSURL`.
++        false => engine::text_of(unsafe { send!(base, "absoluteString"; Id) }),
++    };
++    // SAFETY: null or an `NSString`.
++    let html_text = engine::text_of(html);
++    let html = gtk::c_string(&html_text);
++    let base = gtk::c_string(&servable_base(&base));
++    // SAFETY: the view's widget and two strings it copies.
++    unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
++    new_navigation()
++}
++
++/// `-setAllowsBackForwardNavigationGestures:`, `-setCustomUserAgent:`,
++/// `-setPageZoom:`: accepted, because a guest that sets them means behaviour
++/// this runtime already provides or does not offer, and refusing would abort
++/// its setup.
++unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _value: u8) {}
++unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _value: Id) {}
++unsafe extern "C" fn ignored_double(_receiver: Id, _sel: Sel, _value: f64) {}
++
++/// `-acceptsFirstMouse:`: a click on an unfocused web view both focuses it and
++/// acts, which is what a browser does.
++unsafe extern "C" fn accepts_first_mouse(_receiver: Id, _sel: Sel, _event: Id) -> u8 {
++    1
++}
++
+ pub fn install() {
+     let view = objc::class::lookup(c"NSView").expect("AppKit registers NSView");
+     // Registered as a view with no storage of its own: a guest subclass lays
+     // its ivars out after NSView's, so everything is kept beside the object.
+     let web_view = corefoundation::base::abstract_class(c"WKWebView", Some(view));
+     crate::methods!(web_view, {
++        "loadHTMLString:baseURL:" => load_html_string, c"@32@0:8@16@24";
++        "setAllowsBackForwardNavigationGestures:" => ignored_flag, c"v20@0:8c16";
++        "setCustomUserAgent:" => ignored_object, c"v24@0:8@16";
++        "setPageZoom:" => ignored_double, c"v24@0:8d16";
++        "acceptsFirstMouse:" => accepts_first_mouse, c"c24@0:8@16";
+         "initWithFrame:configuration:" => init_with_frame_configuration, c"@56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+         "initWithFrame:" => init_with_frame, c"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+         "dealloc" => dealloc, c"v16@0:8";

@@ -1,0 +1,27 @@
+diff --git a/crates/foundation/src/collections.rs b/crates/foundation/src/collections.rs
+index cc3357c0d1dd1765e8dcad4b7f3cbefbeba7466e..4ee2ddc22bf4bbc6da19e84fb2d13cf42481fcf2 100644
+--- a/crates/foundation/src/collections.rs
++++ b/crates/foundation/src/collections.rs
+@@ -1123,6 +1123,13 @@ unsafe extern "C" fn dictionary_enumerate(
+     // SAFETY: the guest's own state structure.
+     let state = unsafe { &mut *state };
+     let from = state.state;
++    // The mutation guard is handed out on *every* call, empty or exhausted
++    // included: a guest enumerator reads `state.mutations` after the refill
++    // unconditionally (cocoa_foundation's `NSFastIterator::next` does), so a
++    // zero-item answer must still point it somewhere valid. The items pointer
++    // is the caller's own buffer, which is what a count of zero never reads.
++    state.items = buffer;
++    state.mutations = &NEVER_MUTATED as *const usize as *mut usize;
+     let batch = dictionary.len().saturating_sub(from).min(len);
+     if batch == 0 {
+         return 0;
+@@ -1133,8 +1140,6 @@ unsafe extern "C" fn dictionary_enumerate(
+         unsafe { *buffer.add(i) = dictionary.entries()[from + i].0 as Id };
+     }
+     state.state = from + batch;
+-    state.items = buffer;
+-    state.mutations = &NEVER_MUTATED as *const usize as *mut usize;
+     batch
+ }
+ 

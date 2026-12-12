@@ -1,0 +1,100 @@
+diff --git a/crates/darwin/src/mach/thread.rs b/crates/darwin/src/mach/thread.rs
+index 12f0461..6b27aea 100644
+--- a/crates/darwin/src/mach/thread.rs
++++ b/crates/darwin/src/mach/thread.rs
+@@ -486,6 +486,31 @@ fn suspend_signal() -> Option<i32> {
+     starnix::signal::private_signal(0)
+ }
+ 
++fn signal_blocked_by_thread_mask(mask: u64, signal: i32) -> Option<bool> {
++    let bit = u32::try_from(signal.checked_sub(1)?).ok()?;
++    Some(mask & 1u64.checked_shl(bit)? != 0)
++}
++
++/// Whether `tid` blocks a signal Rosemary needs to park it. Linux exposes the
++/// target thread's mask in procfs; other hosts do not use this signal backend.
++fn signal_blocked_by_thread(tid: i32, signal: i32) -> Option<bool> {
++    #[cfg(target_os = "linux")]
++    {
++        let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).ok()?;
++        let mask = status
++            .lines()
++            .find_map(|line| line.strip_prefix("SigBlk:"))?
++            .trim();
++        let mask = u64::from_str_radix(mask, 16).ok()?;
++        signal_blocked_by_thread_mask(mask, signal)
++    }
++    #[cfg(not(target_os = "linux"))]
++    {
++        let _ = (tid, signal);
++        None
++    }
++}
++
+ /// The signal `thread_abort` interrupts a blocking call with.
+ fn abort_signal() -> Option<i32> {
+     starnix::signal::private_signal(1)
+@@ -605,6 +630,14 @@ pub extern "C" fn thread_suspend(thread: Name) -> i32 {
+         }
+         return KERN_FAILURE;
+     };
++    if signal_blocked_by_thread(tid, signal) == Some(true) {
++        if tracing {
++            eprintln!(
++                "rosemary: thread_suspend: reject port={thread:#x} tid={tid} caller_tid={caller}: suspend signal {signal} is blocked by target"
++            );
++        }
++        return KERN_FAILURE;
++    }
+     let Some(slot) = claim(tid) else {
+         if tracing {
+             eprintln!(
+@@ -1148,6 +1181,48 @@ mod tests {
+     use super::*;
+     use std::sync::atomic::AtomicU64;
+ 
++    #[test]
++    fn a_blocked_suspend_signal_is_detected_from_the_thread_mask() {
++        let signal = starnix::signal::private_signal(0).unwrap();
++        let mask = 1u64 << (signal - 1);
++
++        assert_eq!(signal_blocked_by_thread_mask(mask, signal), Some(true));
++        assert_eq!(signal_blocked_by_thread_mask(mask, signal - 1), Some(false));
++        assert_eq!(signal_blocked_by_thread_mask(mask, 0), None);
++    }
++
++    #[test]
++    fn thread_suspend_fails_instead_of_waiting_for_a_blocked_signal() {
++        static STOP: AtomicBool = AtomicBool::new(false);
++        STOP.store(false, Ordering::Relaxed);
++
++        let signal = suspend_signal().unwrap();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
++            unsafe {
++                libc::sigemptyset(&mut set);
++                libc::sigaddset(&mut set, signal);
++                assert_eq!(
++                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
++                    0
++                );
++            }
++            tx.send(crate::pthread::id() as i32).unwrap();
++            while !STOP.load(Ordering::Relaxed) {
++                std::thread::park_timeout(std::time::Duration::from_millis(1));
++            }
++        });
++        let tid = rx.recv().unwrap();
++        let name = space::insert_thread(crate::process::host_self(), tid);
++
++        assert_eq!(signal_blocked_by_thread(tid, signal), Some(true));
++        assert_eq!(thread_suspend(name), KERN_FAILURE);
++
++        STOP.store(true, Ordering::Relaxed);
++        worker.join().unwrap();
++    }
++
+     /// Whatever `thread_policy_set` was given, a thread reads back as a
+     /// timeshare thread with the default time constraint.
+     #[test]

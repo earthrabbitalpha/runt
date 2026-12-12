@@ -1,0 +1,84 @@
+diff --git a/crates/coreservices/src/events.rs b/crates/coreservices/src/events.rs
+index 3c1119194ca1f83eace03a7bdf2844c238ed4d4d..fbb20930da9564e2ba664e04c8465fefb4f3f70c 100644
+--- a/crates/coreservices/src/events.rs
++++ b/crates/coreservices/src/events.rs
+@@ -189,6 +189,69 @@ pub unsafe extern "C" fn GetEventKind(_event: *const c_void) -> u32 {
+     0
+ }
+ 
++/// `EventHotKeyID`, the identifier a Carbon hot-key registration carries.
++#[repr(C)]
++pub struct EventHotKeyID {
++    pub signature: u32,
++    pub id: u32,
++}
++
++/// `OSStatus RegisterEventHotKey(UInt32, UInt32, EventHotKeyID,
++/// EventTargetRef, OptionBits, EventHotKeyRef *)`.
++///
++/// No Carbon event loop delivers hot-key events here, so registration is
++/// refused rather than accepted and then silently never fired. A caller that
++/// handles the failure keeps working; Tauri's global-shortcut plugin logs it.
++///
++/// # Safety
++///
++/// `out` is null or a writable `EventHotKeyRef`.
++pub unsafe extern "C" fn RegisterEventHotKey(
++    _code: u32,
++    _modifiers: u32,
++    _id: EventHotKeyID,
++    _target: *mut c_void,
++    _options: u32,
++    out: *mut *mut c_void,
++) -> OSStatus {
++    if !out.is_null() {
++        // SAFETY: the caller states it is writable.
++        unsafe { *out = std::ptr::null_mut() };
++    }
++    EVENT_INVALID_PARAMETER
++}
++
++/// `OSStatus UnregisterEventHotKey(EventHotKeyRef)`.
++///
++/// No registration ever succeeds, so every reference is unknown.
++pub unsafe extern "C" fn UnregisterEventHotKey(_reference: *mut c_void) -> OSStatus {
++    EVENT_INVALID_PARAMETER
++}
++
++/// `OSStatus GetEventParameter(EventRef, EventParamName, EventParamType,
++/// EventParamType *, ByteCount, ByteCount *, void *)`.
++///
++/// Nothing here makes a Carbon event, so no event carries a parameter.
++///
++/// # Safety
++///
++/// `out_size` and `out` are null or writable for the stated size.
++pub unsafe extern "C" fn GetEventParameter(
++    _event: *mut c_void,
++    _name: u32,
++    _kind: u32,
++    _actual_kind: *mut u32,
++    _buffer_size: usize,
++    out_size: *mut usize,
++    _out: *mut c_void,
++) -> OSStatus {
++    if !out_size.is_null() {
++        // SAFETY: the caller states it is writable.
++        unsafe { *out_size = 0 };
++    }
++    EVENT_INVALID_PARAMETER
++}
++
+ /// `OSStatus EnableSecureEventInput(void)` and its pair.
+ ///
+ /// Secure input keeps other processes from reading keystrokes; no process
+@@ -247,6 +310,9 @@ exports::exports! {
+         "InstallEventLoopTimer" => InstallEventLoopTimer,
+         "RemoveEventLoopTimer" => RemoveEventLoopTimer,
+         "ReceiveNextEvent" => ReceiveNextEvent,
++        "RegisterEventHotKey" => RegisterEventHotKey,
++        "UnregisterEventHotKey" => UnregisterEventHotKey,
++        "GetEventParameter" => GetEventParameter,
+         "ReleaseEvent" => ReleaseEvent,
+         "SendEventToEventTarget" => SendEventToEventTarget,
+         "SetSystemUIMode" => SetSystemUIMode,

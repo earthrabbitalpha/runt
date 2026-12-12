@@ -1,0 +1,171 @@
+diff --git a/crates/darwin/src/mach/thread.rs b/crates/darwin/src/mach/thread.rs
+index 4285289..12f0461 100644
+--- a/crates/darwin/src/mach/thread.rs
++++ b/crates/darwin/src/mach/thread.rs
+@@ -575,15 +575,42 @@ fn local_thread(thread: Name) -> Option<i32> {
+ /// How long to wait for a thread to park before checking it still exists.
+ const PARK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+ 
++/// Whether to trace the thread-state/suspension path while diagnosing a hang.
++fn trace_thread_suspend() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_THREAD_SUSPEND").is_some())
++}
++
+ /// `kern_return_t thread_suspend(thread_act_t)`
+ pub extern "C" fn thread_suspend(thread: Name) -> i32 {
++    let tracing = trace_thread_suspend();
++    let caller = if tracing {
++        crate::pthread::id() as i32
++    } else {
++        0
++    };
+     let Some(tid) = local_thread(thread) else {
++        if tracing {
++            eprintln!(
++                "rosemary: thread_suspend: reject port={thread:#x} caller_tid={caller}: not a local thread"
++            );
++        }
+         return KERN_INVALID_ARGUMENT;
+     };
+     let (Some(()), Some(signal)) = (install(), suspend_signal()) else {
++        if tracing {
++            eprintln!(
++                "rosemary: thread_suspend: reject port={thread:#x} tid={tid} caller_tid={caller}: suspend signal unavailable"
++            );
++        }
+         return KERN_FAILURE;
+     };
+     let Some(slot) = claim(tid) else {
++        if tracing {
++            eprintln!(
++                "rosemary: thread_suspend: reject port={thread:#x} tid={tid} caller_tid={caller}: no thread slot"
++            );
++        }
+         return KERN_RESOURCE_SHORTAGE;
+     };
+     let guard = slot.control.lock();
+@@ -592,6 +619,12 @@ pub extern "C" fn thread_suspend(thread: Name) -> i32 {
+     // only counts.
+     if count > 0 || slot.task_held.load(Ordering::Acquire) {
+         slot.count.store(count + 1, Ordering::Release);
++        if tracing {
++            eprintln!(
++                "rosemary: thread_suspend: already parked port={thread:#x} tid={tid} caller_tid={caller} count={count} task_held={}",
++                slot.task_held.load(Ordering::Acquire)
++            );
++        }
+         return KERN_SUCCESS;
+     }
+     // A thread resumed a moment ago may still be on its way out of the handler.
+@@ -600,6 +633,11 @@ pub extern "C" fn thread_suspend(thread: Name) -> i32 {
+     }
+     slot.count.store(1, Ordering::Release);
+     slot.phase.store(REQUESTED, Ordering::Release);
++    if tracing {
++        eprintln!(
++            "rosemary: thread_suspend: signal port={thread:#x} tid={tid} caller_tid={caller} signal={signal}"
++        );
++    }
+     if tid == crate::pthread::id() as i32 {
+         // The handler runs before the signal call returns, and parks until
+         // another thread resumes this one - which needs `control`.
+@@ -607,24 +645,55 @@ pub extern "C" fn thread_suspend(thread: Name) -> i32 {
+         if starnix::signal::send_to_thread(tid, signal).is_err() {
+             slot.count.store(0, Ordering::Release);
+             slot.phase.store(RUNNING, Ordering::Release);
++            if tracing {
++                eprintln!(
++                    "rosemary: thread_suspend: self-signal failed port={thread:#x} tid={tid}"
++                );
++            }
+             return KERN_FAILURE;
+         }
+         slot.parked.try_wait();
++        if tracing {
++            eprintln!("rosemary: thread_suspend: self parked port={thread:#x} tid={tid}");
++        }
+         return KERN_SUCCESS;
+     }
+     if starnix::signal::send_to_thread(tid, signal).is_err() {
+         slot.count.store(0, Ordering::Release);
+         slot.phase.store(RUNNING, Ordering::Release);
++        if tracing {
++            eprintln!("rosemary: thread_suspend: signal failed port={thread:#x} tid={tid}");
++        }
+         return KERN_TERMINATED;
+     }
+     // Mach's suspension is done when the call returns, and a collector reads
+     // the registers straight after: wait until they are saved.
++    let mut waits = 0u32;
+     while !slot.parked.wait(Some(PARK_POLL)) {
++        waits += 1;
+         if !alive(tid) {
+             slot.count.store(0, Ordering::Release);
+             slot.phase.store(RUNNING, Ordering::Release);
++            if tracing {
++                eprintln!(
++                    "rosemary: thread_suspend: target exited before parking port={thread:#x} tid={tid} caller_tid={caller} waits={waits}"
++                );
++            }
+             return KERN_TERMINATED;
+         }
++        if tracing && waits % 10 == 0 {
++            eprintln!(
++                "rosemary: thread_suspend: still waiting port={thread:#x} tid={tid} caller_tid={caller} waits={waits} phase={} count={} task_held={}",
++                slot.phase.load(Ordering::Acquire),
++                slot.count.load(Ordering::Acquire),
++                slot.task_held.load(Ordering::Acquire)
++            );
++        }
++    }
++    if tracing {
++        eprintln!(
++            "rosemary: thread_suspend: parked port={thread:#x} tid={tid} caller_tid={caller} waits={waits}"
++        );
+     }
+     KERN_SUCCESS
+ }
+@@ -806,14 +875,28 @@ pub unsafe extern "C" fn thread_get_state(
+     out: *mut u32,
+     count: *mut u32,
+ ) -> i32 {
++    let tracing = trace_thread_suspend();
+     if out.is_null() || count.is_null() {
++        if tracing {
++            eprintln!(
++                "rosemary: thread_get_state: reject port={thread:#x} flavor={flavor}: null output"
++            );
++        }
+         return KERN_INVALID_ARGUMENT;
+     }
+     // Darwin answers for a running thread too, with a snapshot that is stale
+     // as soon as it is read - and Boehm's collector asks for one after it has
+     // already resumed the world. A snapshot is what a brief suspension gives.
+-    let calling = local_thread(thread) == Some(crate::pthread::id() as i32);
+-    let snapshot = !calling && !suspended(thread) && thread_suspend(thread) == KERN_SUCCESS;
++    let caller = crate::pthread::id() as i32;
++    let target = local_thread(thread);
++    let calling = target == Some(caller);
++    let was_suspended = !calling && suspended(thread);
++    if tracing {
++        eprintln!(
++            "rosemary: thread_get_state: port={thread:#x} target_tid={target:?} caller_tid={caller} flavor={flavor} calling={calling} already_suspended={was_suspended}"
++        );
++    }
++    let snapshot = !calling && !was_suspended && thread_suspend(thread) == KERN_SUCCESS;
+     let rc = with_context(thread, |context, _| {
+         let Some(words) = state::get(&context.machine, flavor) else {
+             return KERN_INVALID_ARGUMENT;
+@@ -831,6 +914,11 @@ pub unsafe extern "C" fn thread_get_state(
+     if snapshot {
+         thread_resume(thread);
+     }
++    if tracing {
++        eprintln!(
++            "rosemary: thread_get_state: complete port={thread:#x} target_tid={target:?} caller_tid={caller} flavor={flavor} snapshot={snapshot} result={rc}"
++        );
++    }
+     rc
+ }
+ 

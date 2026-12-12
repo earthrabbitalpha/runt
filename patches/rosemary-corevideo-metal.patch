@@ -1,0 +1,161 @@
+diff --git a/crates/corevideo/src/lib.rs b/crates/corevideo/src/lib.rs
+index fc4d6388767401140c9886041a9a1d9551d0a29c..853377a887a661f25c7356e68a18c583a3cca89f 100644
+--- a/crates/corevideo/src/lib.rs
++++ b/crates/corevideo/src/lib.rs
+@@ -4,6 +4,8 @@
+ pub mod pixel_buffer;
+ 
+ use std::ffi::c_void;
++
++use corefoundation::base::CFTypeRef;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+@@ -349,8 +351,110 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+     unsafe { callback(info, &now, &output, 0, &mut flags_out, context) };
+ }
+ 
++/// A `CVMetalTextureCache`: Metal textures made from CVPixelBuffers.
++///
++/// Stored as an opaque handle; the textures it makes are the buffers'
++/// IOSurfaces, wrapped by whoever asks for the texture.
++struct MetalTextureCache;
++
++/// `CVMetalTextureCacheRef CVMetalTextureCacheCreate(CFAllocatorRef,
++/// CFDictionaryRef, MTLDeviceRef, CFDictionaryRef, CVMetalTextureCacheRef *)`.
++///
++/// # Safety
++///
++/// `cache` is null or writable; the other arguments are unused.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CVMetalTextureCacheCreate(
++    _allocator: CFTypeRef,
++    _attributes: CFTypeRef,
++    _device: CFTypeRef,
++    _texture_attributes: CFTypeRef,
++    cache: *mut CFTypeRef,
++) -> i32 {
++    if cache.is_null() {
++        return -6661; // kCVReturnInvalidArgument
++    }
++    let handle = Box::into_raw(Box::new(MetalTextureCache)) as CFTypeRef;
++    // SAFETY: writable, checked above.
++    unsafe { cache.write(handle) };
++    0 // kCVReturnSuccess
++}
++
++/// `CVReturn CVMetalTextureCacheCreateTextureFromImage(CFAllocatorRef,
++/// CVMetalTextureCacheRef, CVImageBufferRef, CFDictionaryRef, MTLPixelFormat,
++/// size_t, size_t, size_t, CVMetalTextureRef *)`.
++///
++/// The image is passed through as the texture handle: on this runtime the
++/// pixel buffer *is* the surface a Metal texture is made from, so a caller that
++/// wraps it gets an object it can read back with `CVMetalTextureGetTexture`.
++///
++/// # Safety
++///
++/// `image` is null or a live buffer; `texture` is null or writable.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CVMetalTextureCacheCreateTextureFromImage(
++    _allocator: CFTypeRef,
++    _cache: CFTypeRef,
++    image: CFTypeRef,
++    _attributes: CFTypeRef,
++    _format: u32,
++    _width: usize,
++    _height: usize,
++    _plane: usize,
++    texture: *mut CFTypeRef,
++) -> i32 {
++    if texture.is_null() {
++        return -6661; // kCVReturnInvalidArgument
++    }
++    if image.is_null() {
++        return -6683; // kCVReturnInvalidPixelBufferAttributes
++    }
++    // SAFETY: writable, checked above; the caller owns a reference to `image`.
++    unsafe {
++        corefoundation::api::CFRetain(image);
++        texture.write(image);
++    }
++    0
++}
++
++/// `CVMetalTextureRef CVMetalTextureGetTexture(CVMetalTextureRef)`.
++/// The pixel buffer *is* the image a texture is made from here, so the handle
++/// is returned unchanged and the caller's reference is retained.
++///
++/// # Safety
++///
++/// The handle is null or one this module made.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CVMetalTextureGetTexture(texture: CFTypeRef) -> CFTypeRef {
++    if texture.is_null() {
++        return std::ptr::null();
++    }
++    // SAFETY: a live object the caller holds a reference to.
++    unsafe { corefoundation::api::CFRetain(texture) };
++    texture
++}
++
++/// `CFTypeRef CVMetalTextureGetImageBuffer(CVMetalTextureRef)`.
++///
++/// # Safety
++///
++/// The handle is null or one this module made.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CVMetalTextureGetImageBuffer(texture: CFTypeRef) -> CFTypeRef {
++    if texture.is_null() {
++        return std::ptr::null();
++    }
++    // SAFETY: a live object the caller holds a reference to.
++    unsafe { corefoundation::api::CFRetain(texture) };
++    texture
++}
++
+ exports::exports! {
+     functions {
++        "CVMetalTextureCacheCreate" => CVMetalTextureCacheCreate,
++        "CVMetalTextureCacheCreateTextureFromImage" => CVMetalTextureCacheCreateTextureFromImage,
++        "CVMetalTextureGetTexture" => CVMetalTextureGetTexture,
++        "CVMetalTextureGetImageBuffer" => CVMetalTextureGetImageBuffer,
+         "CVDisplayLinkCreateWithCGDisplay" => CVDisplayLinkCreateWithCGDisplay,
+         "CVDisplayLinkCreateWithActiveCGDisplays" => CVDisplayLinkCreateWithActiveCGDisplays,
+         "CVDisplayLinkSetOutputCallback" => CVDisplayLinkSetOutputCallback,
+diff --git a/crates/corevideo/src/pixel_buffer.rs b/crates/corevideo/src/pixel_buffer.rs
+index a1e2968306d54bdb757998730ed86e28dbdd5346..a5208ad2badbc7ca50a2695b728a6c45b9e8816a 100644
+--- a/crates/corevideo/src/pixel_buffer.rs
++++ b/crates/corevideo/src/pixel_buffer.rs
+@@ -822,6 +822,12 @@ pub unsafe extern "C" fn CVPixelBufferGetTypeID() -> usize {
+     corefoundation::base::type_id(class())
+ }
+ 
++/// The pixel buffer's class, for callers outside this module that have a
++/// `CFTypeRef` and must know whether it is one.
++pub fn buffer_class() -> &'static Class {
++    class()
++}
++
+ pub unsafe extern "C" fn CVPixelBufferGetWidth(buffer: CFTypeRef) -> usize {
+     forward_foreign!(
+         c"CVPixelBufferGetWidth",
+diff --git a/crates/rosemary/src/frameworks.rs b/crates/rosemary/src/frameworks.rs
+index ea7490b36349b450770f31421db0ca8c80ed6c74..352737bf239c6a4e0ff24cd16f71aa1d17f6901e 100644
+--- a/crates/rosemary/src/frameworks.rs
++++ b/crates/rosemary/src/frameworks.rs
+@@ -946,7 +946,14 @@ fn coremedia_data() -> Vec<(String, u64)> {
+ }
+ 
+ fn corevideo_data() -> Vec<(String, u64)> {
+-    corefoundation::base::string_globals(CV_CONSTANTS)
++    let mut out = corefoundation::base::string_globals(CV_CONSTANTS);
++    // Keys used when making Metal textures from a pixel buffer. They are read
++    // back by name, so a cell holding the name is what a lookup finds.
++    out.extend(corefoundation::base::string_globals(&[
++        ("_kCVMetalTextureUsage", "CVMetalTextureUsage"),
++        ("_kCVMetalTextureIsFlipped", "CVMetalTextureIsFlipped"),
++    ]));
++    out
+ }
+ 
+ fn avfoundation_data() -> Vec<(String, u64)> {

@@ -1,0 +1,93 @@
+diff --git a/crates/webkit/src/compositor/state.rs b/crates/webkit/src/compositor/state.rs
+index 5f156ae286226c9650e037a9a70b672441983f1f..3d661e0ce4f57dcb7916b798d2a08cadc73e1d1b 100644
+--- a/crates/webkit/src/compositor/state.rs
++++ b/crates/webkit/src/compositor/state.rs
+@@ -569,6 +569,15 @@ impl State {
+         let Some(keyboard) = self.keyboard.clone() else {
+             return;
+         };
++        if crate::engine::tracing() {
++            eprintln!(
++                "rosemary: webkit: compositor: keyboard focus {}",
++                match target {
++                    Some(_) => "has a window",
++                    None => "has no window yet",
++                }
++            );
++        }
+         if keyboard.current_focus() == target {
+             return;
+         }
+@@ -1265,6 +1274,14 @@ impl XdgShellHandler for State {
+             },
+         );
+         self.place(window);
++        // A view reports keyboard focus as the AppKit view becomes first
++        // responder, which is before GTK has committed its toplevel here. That
++        // focus request found no window and did nothing; now there is one to
++        // give the keyboard to. Without this the page gets pointer input but
++        // no keys until a popup (a context menu, say) happens to focus it.
++        if self.keyboard_window == Some(window) {
++            self.focus_keyboard();
++        }
+     }
+ 
+     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+diff --git a/crates/webkit/src/compositor/tests.rs b/crates/webkit/src/compositor/tests.rs
+index 39f4aa374025598f2046a365e8b36cb1068c2972..cf21d7a477d39c49ddb2ca51abdebe8dc2346b82 100644
+--- a/crates/webkit/src/compositor/tests.rs
++++ b/crates/webkit/src/compositor/tests.rs
+@@ -339,9 +339,51 @@ fn a_toplevel_is_drawn_throttled_and_given_input() {
+     assert_eq!(client.keys, [(30, true), (30, false)]);
+ }
+ 
++/// A view names its surface for focus before GTK has committed the toplevel.
++/// The compositor must apply that focus when the toplevel arrives, or the page
++/// gets no keys until a popup (a context menu, say) happens to refocus it.
++#[test]
++fn focus_named_before_the_toplevel_commit_is_applied_when_it_arrives() {
++    let compositor = Compositor::start(|| {}, Composition::Cpu).expect("the compositor starts");
++    let stream = UnixStream::connect(&compositor.socket).expect("connect");
++    let connection = Connection::from_socket(stream).expect("a Wayland connection");
++    let (globals, mut queue) = registry_queue_init::<Client>(&connection).expect("globals");
++    let handle = queue.handle();
++    let mut client = Client::default();
++    let wl_compositor: wl_compositor::WlCompositor =
++        globals.bind(&handle, 4..=6, ()).expect("wl_compositor");
++    let base: xdg_wm_base::XdgWmBase = globals.bind(&handle, 1..=6, ()).expect("xdg_wm_base");
++    let seat: wl_seat::WlSeat = globals.bind(&handle, 5..=7, ()).expect("wl_seat");
++    let _keyboard = seat.get_keyboard(&handle, ());
++
++    let surface = wl_compositor.create_surface(&handle, ());
++    let xdg = base.get_xdg_surface(&surface, &handle, ());
++    let _toplevel = xdg.get_toplevel(&handle, ());
++    let id = surface.id().protocol_id();
++
++    // The focus arrives first, as the AppKit view becomes first responder.
++    compositor.send(Command::Focus { surface: Some(id) });
++    // Let the compositor take it while it still has no window for the surface.
++    std::thread::sleep(Duration::from_millis(50));
++
++    surface.commit();
++    connection.flush().expect("flush");
++    until(&mut queue, &mut client, |c| c.keyboard_entered);
++
++    compositor.send(Command::Key {
++        key: 30,
++        pressed: true,
++    });
++    compositor.send(Command::Key {
++        key: 30,
++        pressed: false,
++    });
++    until(&mut queue, &mut client, |c| c.keys.len() == 2);
++    assert_eq!(client.keys, [(30, true), (30, false)]);
++}
++
+ /// The refresh rates of the outputs the surface is on.
+-fn on(client: &Client) -> Vec<i32> {
+-    client
++fn on(client: &Client) -> Vec<i32> {    client
+         .on
+         .iter()
+         .filter_map(|id| client.refresh.get(id).copied())

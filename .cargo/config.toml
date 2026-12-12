@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Fast-build configuration (Linux x86_64 host).
+#
+# Requires: clang, mold, sccache on PATH (the Nix devshell provides all
+# three: `nix develop`).
+#
+# Fallback without those tools: unset them per-invocation, e.g.
+#   CARGO_BUILD_RUSTC_WRAPPER= \
+#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc \
+#   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS= \
+#   cargo build
+# (the rustflags env replaces the mold link-arg; empty falls back to the
+#   default linker driver. scripts/fast-build.sh automates the fallback.)
+#
+# NOTE on the Cranelift dev backend: it was tried here and removed.
+# Cranelift compiles epaint's font rasteriser (via fearless_simd /
+# vello_common) but panics at runtime on unsupported AVX intrinsics
+# (llvm.x86.avx.cvtt.ps2dq.256, llvm.x86.sse2.psrl.w;
+# rust-lang/rustc_codegen_cranelift#171) as soon as any text is laid out.
+# Mold + sccache + incremental + 256 codegen units (see the dev profile
+# in Cargo.toml) give most of the build-time win without the crash.
+# To experiment again on a future nightly, uncomment the block below
+# (requires the rustc-codegen-cranelift component) and accept that the
+# GUI may abort when fonts rasterise:
+#
+# [unstable]
+# codegen-backend = true
+# [profile.dev]
+# codegen-backend = "cranelift"
+
+[build]
+rustc-wrapper = "sccache"
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

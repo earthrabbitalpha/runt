@@ -1,0 +1,15 @@
+diff --git a/crates/rosemary/src/objc/dispatch.rs b/crates/rosemary/src/objc/dispatch.rs
+index b0e9c4f71174d071d9f01ba67b32f734cd66d94e..27cc260b3742a12be3ad25df92cc520b6d946796 100644
+--- a/crates/rosemary/src/objc/dispatch.rs
++++ b/crates/rosemary/src/objc/dispatch.rs
+@@ -151,6 +151,10 @@ pub(super) static RUNTIME: &[Runtime] = &[
+     rtc!([0], "class_copyIvarList", P, P, P),
+     rtc!([0], "class_copyPropertyList", P, P, P),
+     rtc!([0] -> true, "class_createInstance", P, P, U64),
++    rtc!([0], "class_addIvar", U8, P, P, P, U8, U8),
++    rtc!([0], "class_addProtocol", U8, P, P),
++    rt!("ivar_getTypeEncoding", P, P),
++    rtc!([0], "objc_disposeClassPair", V, P),
+     rtc!([0], "class_getClassMethod", P, P, P),
+     // `const char *class_getImageName(Class)`: answered by the image-name hook
+     // Swift installs, for its own classes.

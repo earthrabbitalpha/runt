@@ -1,0 +1,952 @@
+diff --git a/crates/appkit/src/lib.rs b/crates/appkit/src/lib.rs
+index f97f0ddc3eb43662ffb02e7de0c78455418bad9c..79c61177ccbb35bc724d71c3842b1e04760711d2 100644
+--- a/crates/appkit/src/lib.rs
++++ b/crates/appkit/src/lib.rs
+@@ -24,7 +24,6 @@ pub mod button;
+ mod cassowary;
+ mod catalog;
+ mod cell;
+-mod protocols;
+ pub mod cgcontext;
+ pub mod cgevent;
+ pub mod cgfont;
+@@ -49,6 +48,7 @@ pub mod hitheme;
+ pub mod launch;
+ pub mod launchservices;
+ mod props;
++mod protocols;
+ pub(crate) mod quartz;
+ mod table_views;
+ mod view_controller;
+@@ -456,7 +456,10 @@ const IMAGE_NAMES: &[&str] = &[
+ ///
+ /// None beyond being called as the C function it is.
+ #[allow(non_snake_case)]
+-pub unsafe extern "C" fn CGWindowListCopyWindowInfo(_option: u32, _relative: u32) -> corefoundation::base::CFTypeRef {
++pub unsafe extern "C" fn CGWindowListCopyWindowInfo(
++    _option: u32,
++    _relative: u32,
++) -> corefoundation::base::CFTypeRef {
+     corefoundation::collections::new_array(
+         &[],
+         corefoundation::callbacks::Policy::from_type_callbacks(),
+diff --git a/crates/appkit/src/protocols.rs b/crates/appkit/src/protocols.rs
+index 73d04705c3406ef69971a63dfa119cc1662e76f6..b054d4a221d6a3ad4bd73884d127ec8af724f13c 100644
+--- a/crates/appkit/src/protocols.rs
++++ b/crates/appkit/src/protocols.rs
+@@ -12,14 +12,23 @@ use std::ffi::CStr;
+ const TEXT_INPUT_CLIENT: &[(&str, &CStr)] = &[
+     ("insertText:replacementRange:", c"v40@0:8@16{_NSRange=QQ}24"),
+     ("doCommandBySelector:", c"v24@0:8:16"),
+-    ("setMarkedText:selectedRange:replacementRange:", c"v56@0:8@16{_NSRange=QQ}24{_NSRange=QQ}40"),
++    (
++        "setMarkedText:selectedRange:replacementRange:",
++        c"v56@0:8@16{_NSRange=QQ}24{_NSRange=QQ}40",
++    ),
+     ("unmarkText", c"v16@0:8"),
+     ("hasMarkedText", c"c16@0:8"),
+     ("markedRange", c"{_NSRange=QQ}16@0:8"),
+     ("selectedRange", c"{_NSRange=QQ}16@0:8"),
+     ("validAttributesForMarkedText", c"@16@0:8"),
+-    ("attributedSubstringForProposedRange:actualRange:", c"@48@0:8{_NSRange=QQ}16^{_NSRange=QQ}32"),
+-    ("firstRectForCharacterRange:actualRange:", c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{_NSRange=QQ}16^{_NSRange=QQ}32"),
++    (
++        "attributedSubstringForProposedRange:actualRange:",
++        c"@48@0:8{_NSRange=QQ}16^{_NSRange=QQ}32",
++    ),
++    (
++        "firstRectForCharacterRange:actualRange:",
++        c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{_NSRange=QQ}16^{_NSRange=QQ}32",
++    ),
+     ("characterIndexForPoint:", c"Q32@0:8{CGPoint=dd}16"),
+ ];
+ 
+diff --git a/crates/corefoundation/src/api.rs b/crates/corefoundation/src/api.rs
+index 5bc4eadb4005880dab33120aa2d60f5824e851d7..11080155d0c32771919af95c75c434d023c3b6a9 100644
+--- a/crates/corefoundation/src/api.rs
++++ b/crates/corefoundation/src/api.rs
+@@ -1751,7 +1751,11 @@ pub unsafe extern "C" fn CFArrayGetCount(array: CFTypeRef) -> CFIndex {
+ /// # Safety
+ ///
+ /// `values` is writable for as many entries as the clamped range holds.
+-pub unsafe extern "C" fn CFArrayGetValues(array: CFTypeRef, range: CFRange, values: *mut CFTypeRef) {
++pub unsafe extern "C" fn CFArrayGetValues(
++    array: CFTypeRef,
++    range: CFRange,
++    values: *mut CFTypeRef,
++) {
+     if values.is_null() {
+         return;
+     }
+@@ -4263,7 +4267,10 @@ mod no_copy_tests {
+             block
+         };
+         // A reused address was freed as some earlier block, not as this one.
+-        FREED.lock().unwrap().retain(|&freed| freed != block as usize);
++        FREED
++            .lock()
++            .unwrap()
++            .retain(|&freed| freed != block as usize);
+         block
+     }
+ 
+diff --git a/crates/corefoundation/src/collections.rs b/crates/corefoundation/src/collections.rs
+index 83616a29b73705e22c60a3183e491e535ac7fe06..83854c90dec76b528b73dcabd50bc5430ed8327c 100644
+--- a/crates/corefoundation/src/collections.rs
++++ b/crates/corefoundation/src/collections.rs
+@@ -687,7 +687,8 @@ unsafe impl Send for Handed {}
+ 
+ impl Handed {
+     /// Release the buffer this handoff carries.
+-    pub fn release(self) {        match self {
++    pub fn release(self) {
++        match self {
+             Handed::Free(block) => {
+                 // SAFETY: a `malloc` block the caller gave away.
+                 unsafe { objc::allocator::guest_free(block) };
+@@ -859,10 +860,7 @@ mod tests {
+         assert!(!block.is_null());
+         // SAFETY: the block covers the three bytes copied into it.
+         unsafe { std::ptr::copy_nonoverlapping(b"abc".as_ptr(), block, 3) };
+-        let data = new_data_handed(
+-            b"abc".to_vec(),
+-            Some(Handed::Free(block.cast())),
+-        );
++        let data = new_data_handed(b"abc".to_vec(), Some(Handed::Free(block.cast())));
+         // SAFETY: a data object this test made.
+         let contents =
+             unsafe { contents::<DataContents>(data, data_class()) }.expect("a data object");
+diff --git a/crates/coreservices/src/lib.rs b/crates/coreservices/src/lib.rs
+index 1e1aa4c01ed9fbb396565a83e39b20c0a3190926..0a71ed0c1090bda6040300b48b13413867efb028 100644
+--- a/crates/coreservices/src/lib.rs
++++ b/crates/coreservices/src/lib.rs
+@@ -9,8 +9,8 @@ pub mod events;
+ pub mod files;
+ pub mod icons;
+ pub mod process;
+-pub mod systemconfig;
+ pub mod resources;
++pub mod systemconfig;
+ pub mod textencoding;
+ pub mod uti;
+ pub mod uttype;
+diff --git a/crates/darwin/src/fcntl.rs b/crates/darwin/src/fcntl.rs
+index 6c7e7efca967a6ceaf84abd53355eecd43d0b07b..789157fa67e79e66d0d585ef9c9e03a0e24ef230 100644
+--- a/crates/darwin/src/fcntl.rs
++++ b/crates/darwin/src/fcntl.rs
+@@ -855,9 +855,15 @@ mod tests {
+         unsafe { libc::close(read_end) };
+ 
+         // SAFETY: a live descriptor and the scalar `1` Darwin's command takes.
+-        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_SETNOSIGPIPE, 1) }, 0);
++        assert_eq!(
++            unsafe { entry::fcntl(write_end, cmd::F_SETNOSIGPIPE, 1) },
++            0
++        );
+         // SAFETY: a live descriptor; the getter takes no third argument.
+-        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_GETNOSIGPIPE, 0) }, 1);
++        assert_eq!(
++            unsafe { entry::fcntl(write_end, cmd::F_GETNOSIGPIPE, 0) },
++            1
++        );
+ 
+         let byte = b'x';
+         // SAFETY: one readable byte and the descriptor is open.
+@@ -866,9 +872,15 @@ mod tests {
+         assert_eq!((wrote, error), (-1, libc::EPIPE), "no SIGPIPE was raised");
+ 
+         // SAFETY: a live descriptor and the scalar `0` Darwin's command takes.
+-        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_SETNOSIGPIPE, 0) }, 0);
++        assert_eq!(
++            unsafe { entry::fcntl(write_end, cmd::F_SETNOSIGPIPE, 0) },
++            0
++        );
+         // SAFETY: a live descriptor; the getter takes no third argument.
+-        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_GETNOSIGPIPE, 0) }, 0);
++        assert_eq!(
++            unsafe { entry::fcntl(write_end, cmd::F_GETNOSIGPIPE, 0) },
++            0
++        );
+         // SAFETY: a descriptor this test owns.
+         unsafe { libc::close(write_end) };
+         crate::net::sockopt::forget(write_end);
+diff --git a/crates/darwin/src/lib.rs b/crates/darwin/src/lib.rs
+index 2ac2451e9b79174a52cda15b708c94439f0c934b..45e2fec2e462c1810910d5e8ffbdad68d93c88c2 100644
+--- a/crates/darwin/src/lib.rs
++++ b/crates/darwin/src/lib.rs
+@@ -35,13 +35,13 @@ pub mod bsd;
+ pub mod callback;
+ pub mod clock;
+ mod clonecopy;
+-#[cfg(not(target_os = "macos"))]
+-mod copyfile;
+ pub mod commoncrypto;
+ #[cfg(not(target_os = "macos"))]
+ pub mod commpage;
+ #[cfg(not(target_os = "macos"))]
+ pub mod compat;
++#[cfg(not(target_os = "macos"))]
++mod copyfile;
+ pub mod cpu;
+ pub mod credentials;
+ pub mod crypt;
+diff --git a/crates/darwin/src/mach/local.rs b/crates/darwin/src/mach/local.rs
+index 040a73c03ffff196eabf01b5b1d7236f5a16a981..59cb4e8c12b449df427a03a64f78a3281f4aa8fe 100644
+--- a/crates/darwin/src/mach/local.rs
++++ b/crates/darwin/src/mach/local.rs
+@@ -7,7 +7,7 @@
+ //! `kern_return_t`.
+ 
+ use std::ffi::c_void;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+ 
+ use starnix::memory::{self, FaultKind};
+ 
+@@ -46,6 +46,19 @@ pub type WriteHook = fn(address: u64, len: u64);
+ 
+ static PROTECT: AtomicUsize = AtomicUsize::new(0);
+ static BEFORE_WRITE: AtomicUsize = AtomicUsize::new(0);
++/// The main executable's base, once the runtime has mapped it.
++///
++/// `mach_vm_allocate` with `VM_FLAGS_ANYWHERE` places memory in the same 4 GiB
++/// window as this, as the kernel does on Darwin. A guest hook engine uses a
++/// 32-bit relative jump to reach the trampolines it allocates, and a host
++/// `mmap` address in the 0x7f... range does not fit in one.
++static ANCHOR: AtomicU64 = AtomicU64::new(0);
++static NEXT_HINT: AtomicU64 = AtomicU64::new(0x2000_0000);
++
++/// Tell `mach_vm_allocate` where the main executable was mapped.
++pub fn set_anchor(base: u64) {
++    ANCHOR.store(base, Ordering::Release);
++}
+ 
+ /// Install the runtime's protection change. Must be async-signal-safe.
+ pub fn set_protect_hook(hook: ProtectHook) {
+@@ -288,6 +301,25 @@ pub fn place(
+         return Ok(mapped);
+     }
+     if align_mask == page() - 1 {
++        // Place in the main executable's window when there is one. The kernel
++        // is free to ignore the hint, and then a host mapping is still a
++        // correct answer - it is only the guest's 32-bit reach that suffers.
++        let anchor = ANCHOR.load(Ordering::Acquire);
++        if anchor != 0 {
++            let window = anchor & !0xffff_ffff;
++            let mask = page() - 1;
++            for _ in 0..8 {
++                let offset = NEXT_HINT.fetch_add(length + 0x1000, Ordering::Relaxed) & 0xffff_ffff;
++                let hint = window | (offset & !mask);
++                if let Ok(mapped) = map(hint, 0) {
++                    if (mapped >> 32) == (window >> 32) {
++                        return Ok(mapped);
++                    }
++                    // SAFETY: the mapping this call just made.
++                    unsafe { libc::munmap(mapped as *mut c_void, length as usize) };
++                }
++            }
++        }
+         return map(0, 0);
+     }
+     // Reserve enough to find an aligned start in, map over that start, and
+@@ -383,6 +415,13 @@ mod tests {
+         assert_eq!(pages(u64::MAX - 1, 4), None);
+     }
+ 
++    #[test]
++    fn mach_allocations_follow_the_anchor() {
++        set_anchor(0x1_0000_0000);
++        let base = allocate(0, 0x1000, VM_FLAGS_ANYWHERE).unwrap();
++        assert_eq!(base >> 32, 1, "allocated at {base:#x}");
++    }
++
+     #[test]
+     fn copying_forwards_and_backwards_keeps_the_source_as_it_was() {
+         let mut bytes: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+diff --git a/crates/darwin/src/net/sockopt.rs b/crates/darwin/src/net/sockopt.rs
+index acb54d3d77ee4d09f23856a3d29552c9c0c3ccb7..bdc3b14a57831e5d27cc4579e14d01deac2a8692 100644
+--- a/crates/darwin/src/net/sockopt.rs
++++ b/crates/darwin/src/net/sockopt.rs
+@@ -585,7 +585,9 @@ pub fn without_sigpipe(write: impl FnOnce() -> isize) -> isize {
+                 tv_nsec: 0,
+             };
+             // SAFETY: the set this function built and a zero timeout.
+-            unsafe { libc::sigtimedwait(&raw const set, core::ptr::null_mut(), &raw const timeout) };
++            unsafe {
++                libc::sigtimedwait(&raw const set, core::ptr::null_mut(), &raw const timeout)
++            };
+         }
+     }
+     // SAFETY: the mask this function saved above.
+diff --git a/crates/foundation/src/collections.rs b/crates/foundation/src/collections.rs
+index e41a85dc78b30fda406cf45fe588b5389b05983a..7164149d6ef0f0bdad65dfb1e384a32e6f05a1b5 100644
+--- a/crates/foundation/src/collections.rs
++++ b/crates/foundation/src/collections.rs
+@@ -3303,7 +3303,11 @@ mod tests {
+                 block.id(),
+             )
+         };
+-        assert_eq!(CALLED.load(Ordering::Relaxed), 0, "called by the initializer");
++        assert_eq!(
++            CALLED.load(Ordering::Relaxed),
++            0,
++            "called by the initializer"
++        );
+         // SAFETY: a data object this test made; its `-dealloc` invokes the block.
+         unsafe { objc::arc::release(data) };
+         assert_eq!(CALLED.load(Ordering::Relaxed), 1);
+diff --git a/crates/foundation/src/lib.rs b/crates/foundation/src/lib.rs
+index 4a95bcda912205162c36a24fa665bdfa25a6643e..ad361baac60495ee305d2e3bdff4048e01f2b077 100644
+--- a/crates/foundation/src/lib.rs
++++ b/crates/foundation/src/lib.rs
+@@ -210,7 +210,11 @@ unsafe fn send_scalar<T>(receiver: objc::object::Id, name: &str) -> Option<T> {
+ /// behaviour of their own. Apple Events and a notification centre are absent on
+ /// this host; the objects answer messages that go nowhere rather than refusing
+ /// the guest's whole subclass.
+-const ABSTRACT_CLASSES: &[&str] = &["NSAppleScript", "NSUserNotification", "NSUserNotificationCenter"];
++const ABSTRACT_CLASSES: &[&str] = &[
++    "NSAppleScript",
++    "NSUserNotification",
++    "NSUserNotificationCenter",
++];
+ 
+ /// The class objects this crate publishes as *data*, Mach-O spelling included.
+ ///
+@@ -474,7 +478,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
+     ("_NSHTTPCookieMaximumAge", "Max-Age"),
+     // The type a browsing activity carries; nothing here continues one, but a
+     // caller that names it must find a stable value.
+-    ("_NSUserActivityTypeBrowsingWeb", "NSUserActivityTypeBrowsingWeb"),
++    (
++        "_NSUserActivityTypeBrowsingWeb",
++        "NSUserActivityTypeBrowsingWeb",
++    ),
+     (
+         "_NSURLVolumeAvailableCapacityForImportantUsageKey",
+         "NSURLVolumeAvailableCapacityForImportantUsageKey",
+diff --git a/crates/foundation/src/timer.rs b/crates/foundation/src/timer.rs
+index 4d8d8b78efee04fbd930a71b906516b618ede8db..7bcec7f42d3a67c06c0ce6c9764aa97a502943ab 100644
+--- a/crates/foundation/src/timer.rs
++++ b/crates/foundation/src/timer.rs
+@@ -208,7 +208,8 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+             timer.block,
+         )
+     };
+-    if !block.is_null() {        // `+timerWithTimeInterval:repeats:block:` takes `void (^)(NSTimer *)`.
++    if !block.is_null() {
++        // `+timerWithTimeInterval:repeats:block:` takes `void (^)(NSTimer *)`.
+         // SAFETY: the block this module copied, with that prototype.
+         unsafe { crate::block::call_with(block, object) };
+         if repeats == 0 {
+@@ -287,7 +288,8 @@ fn make(
+ /// `+[NSTimer timerWithTimeInterval:repeats:block:]` is how a program queues
+ /// work for the main run loop without a target and selector; the block is
+ /// copied and released with the timer.
+-fn make_block(interval: f64, block: Id, repeats: bool, schedule: bool) -> Id {    let class = objc::class::lookup(c"NSTimer").expect("registered by this module");
++fn make_block(interval: f64, block: Id, repeats: bool, schedule: bool) -> Id {
++    let class = objc::class::lookup(c"NSTimer").expect("registered by this module");
+     // SAFETY: `Timer` is the layout the class was registered with.
+     let object = unsafe { corefoundation::base::allocate::<Timer>(class) };
+     let interval = interval.max(0.0001);
+@@ -541,7 +543,8 @@ unsafe extern "C" fn timer_dealloc(receiver: Id, _sel: Sel) {
+     objc::arc::finalize(receiver);
+ }
+ 
+-unsafe extern "C" fn invalidate(receiver: Id, _sel: Sel) {    let timer = timer_of(receiver);
++unsafe extern "C" fn invalidate(receiver: Id, _sel: Sel) {
++    let timer = timer_of(receiver);
+     if timer.timer.is_null() {
+         return;
+     }
+@@ -602,7 +605,8 @@ unsafe extern "C" fn current_run_loop(class: Id, _sel: Sel) -> Id {
+     }) as Id
+ }
+ 
+-unsafe extern "C" fn add_timer_for_mode(_receiver: Id, _sel: Sel, timer: Id, _mode: Id) {    if !timer.is_null() {
++unsafe extern "C" fn add_timer_for_mode(_receiver: Id, _sel: Sel, timer: Id, _mode: Id) {
++    if !timer.is_null() {
+         add_to_main_loop(timer);
+     }
+ }
+diff --git a/crates/foundation/src/urlsession.rs b/crates/foundation/src/urlsession.rs
+index d3e2c69b735bd3802dad165df8092f29f1909a70..dfa78ceddabe42d3f27dd17256b25ca88f57a590 100644
+--- a/crates/foundation/src/urlsession.rs
++++ b/crates/foundation/src/urlsession.rs
+@@ -365,7 +365,9 @@ unsafe extern "C" fn response_value_for_header_field(receiver: Id, _sel: Sel, na
+         .headers
+         .iter()
+         .find(|(key, _)| key.eq_ignore_ascii_case(&wanted))
+-        .map_or(std::ptr::null_mut(), |(_, value)| autoreleased_string(value))
++        .map_or(std::ptr::null_mut(), |(_, value)| {
++            autoreleased_string(value)
++        })
+ }
+ 
+ /// `-allHeaderFields`, keyed by the header name as it arrived.
+diff --git a/crates/machish/src/extensions/objc.rs b/crates/machish/src/extensions/objc.rs
+index c7a4b10ba67eb20a42b506605b8391c2d78c2f24..575bea022da2a4e041149cd3e6a223aa3275b884 100644
+--- a/crates/machish/src/extensions/objc.rs
++++ b/crates/machish/src/extensions/objc.rs
+@@ -894,10 +894,13 @@ mod tests {
+     impl ObjcMemory for Flat {
+         fn read(&self, addr: Word, out: &mut [u8]) -> Result<()> {
+             let start = addr.wrapping_sub(BASE) as usize;
+-            let src = self.0.get(start..start.wrapping_add(out.len())).ok_or(Error::OutOfBounds {
+-                addr,
+-                len: out.len(),
+-            })?;
++            let src =
++                self.0
++                    .get(start..start.wrapping_add(out.len()))
++                    .ok_or(Error::OutOfBounds {
++                        addr,
++                        len: out.len(),
++                    })?;
+             out.copy_from_slice(src);
+             Ok(())
+         }
+diff --git a/crates/machish/src/memory/host_mmap.rs b/crates/machish/src/memory/host_mmap.rs
+index 3ce229a7b162cb3d60f322b6e7a202cd19961f46..fec81da9455c8e37df36a1b80b97d9e133fb829b 100644
+--- a/crates/machish/src/memory/host_mmap.rs
++++ b/crates/machish/src/memory/host_mmap.rs
+@@ -50,6 +50,17 @@ pub struct MmapSpace {
+     jit: bool,
+     /// Whether [`map_file`](AddressSpace::map_file) maps rather than declines.
+     file_backed: bool,
++    /// Base of the first image reserved here, which is the main executable.
++    ///
++    /// Later, position-independent images are placed in the same 4 GiB window
++    /// as this one instead of wherever the host's `mmap` happens to put them.
++    /// That is what dyld does, and some guests rely on it: a hook engine writes
++    /// a 32-bit relative jump from the main executable to a dylib or to a
++    /// trampoline it allocated, which only reaches an address in that window.
++    anchor: Option<usize>,
++    /// Next offset from the anchor to try. Rotated so a run of allocations
++    /// does not keep asking for the same occupied page.
++    next_hint: usize,
+ }
+ 
+ impl MmapSpace {
+@@ -59,6 +70,8 @@ impl MmapSpace {
+             want_exec: false,
+             jit: false,
+             file_backed: false,
++            anchor: None,
++            next_hint: 0x1000_0000,
+         }
+     }
+ 
+@@ -155,6 +168,9 @@ impl MmapSpace {
+     /// Map `size` bytes wherever the kernel likes, trimming to `align`.
+     /// Mirrors `selfish/src/memory/host_mmap.rs:50-91`.
+     fn reserve_anywhere(&mut self, size: usize, align: usize) -> Result<Word> {
++        if let Some(base) = self.reserve_near(size, align) {
++            return Ok(base);
++        }
+         let align = align.max(1).next_power_of_two();
+         let over = size
+             .checked_add(align)
+@@ -187,6 +203,57 @@ impl MmapSpace {
+         Ok(aligned as Word)
+     }
+ 
++    /// Place a later image in the same 4 GiB window as the main executable.
++    ///
++    /// dyld does this, and some guests depend on it: a hook engine computes a
++    /// 32-bit relative jump from code in the main image to a dylib, or to a
++    /// trampoline allocated near it. A host `mmap` address (the 0x7f... range)
++    /// does not fit in that displacement, so the guest's jump lands in a hole.
++    /// `None` means the kernel would not place the mapping in the window.
++    fn reserve_near(&mut self, size: usize, align: usize) -> Option<Word> {
++        let anchor = self.anchor?;
++        let align = align.max(1).next_power_of_two();
++        let window = anchor & !0xffff_ffffusize;
++        let over = size.checked_add(align)?;
++        let (prot, flags) = self.mmap_flags();
++        for _ in 0..8 {
++            let offset = self.next_hint & 0xffff_ffff;
++            self.next_hint = self.next_hint.wrapping_add(over).wrapping_add(0x1000) & 0xffff_ffff;
++            if self.next_hint < 0x1000_0000 {
++                self.next_hint = 0x1000_0000;
++            }
++            let hint = window | (offset & !(align - 1));
++            // SAFETY: an advisory hint; the result is checked before use.
++            let raw = unsafe { libc::mmap(hint as *mut c_void, over, prot, flags, -1, 0) };
++            if raw == libc::MAP_FAILED {
++                continue;
++            }
++            let raw = raw as usize;
++            let aligned = (raw + (align - 1)) & !(align - 1);
++            if (aligned >> 32) != (window >> 32) || self.collides(aligned, size) {
++                // SAFETY: the mapping just made, which nothing else has seen.
++                unsafe { libc::munmap(raw as *mut c_void, over) };
++                continue;
++            }
++            let head = aligned - raw;
++            if head > 0 {
++                // SAFETY: leading slack this call mapped.
++                unsafe { libc::munmap(raw as *mut c_void, head) };
++            }
++            let tail = over - head - size;
++            if tail > 0 {
++                // SAFETY: trailing slack this call mapped.
++                unsafe { libc::munmap((aligned + size) as *mut c_void, tail) };
++            }
++            self.regions.push(Region {
++                base: aligned as *mut u8,
++                len: size,
++            });
++            return Some(aligned as Word);
++        }
++        None
++    }
++
+     /// Try to map `size` bytes exactly at `want`, without `MAP_FIXED`.
+     ///
+     /// Returns `Ok(None)` if the kernel placed us elsewhere, having already
+@@ -262,7 +329,7 @@ impl AddressSpace for MmapSpace {
+             };
+         }
+ 
+-        match placement {
++        let base = match placement {
+             Placement::Anywhere => self.reserve_anywhere(size, align),
+             Placement::Preferred(want) => match self.try_reserve_at(size, want)? {
+                 Some(base) => Ok(base),
+@@ -271,7 +338,13 @@ impl AddressSpace for MmapSpace {
+             Placement::Fixed(want) => self
+                 .try_reserve_at(size, want)?
+                 .ok_or(Error::Memory("fixed placement unavailable")),
++        }?;
++        // The first reservation is the main executable. Everything after it
++        // follows the same window, as dyld arranges.
++        if self.anchor.is_none() {
++            self.anchor = Some(base as usize);
+         }
++        Ok(base)
+     }
+ 
+     fn write(&mut self, addr: Word, data: &[u8]) -> Result<()> {
+@@ -451,7 +524,6 @@ mod tests {
+         let mut mem = MmapSpace::new();
+         let base = mem.reserve(0x8000, 0x4000, Placement::Anywhere).unwrap();
+         assert_eq!(base % 0x4000, 0);
+-
+         let mut out = [0xffu8; 16];
+         mem.read(base, &mut out).unwrap();
+         assert_eq!(out, [0u8; 16]);
+@@ -467,6 +539,24 @@ mod tests {
+         assert_eq!(&out, b"machish");
+     }
+ 
++    #[test]
++    fn later_images_follow_the_first_window() {
++        // The first reservation is the main executable. A later PIE image must
++        // keep the same high half, because a guest's 32-bit hook jump depends
++        // on reaching it from main-image code.
++        let mut mem = MmapSpace::new();
++        let main = mem
++            .reserve(0x4000, 0x1000, Placement::Preferred(0x1_0000_0000))
++            .unwrap();
++        assert_eq!(main, 0x1_0000_0000);
++        let dylib = mem.reserve(0x4000, 0x1000, Placement::Anywhere).unwrap();
++        assert_eq!(
++            dylib >> 32,
++            main >> 32,
++            "dylib at {dylib:#x}, main at {main:#x}"
++        );
++    }
++
+     #[test]
+     fn bounds_are_enforced() {
+         let mut mem = MmapSpace::new();
+diff --git a/crates/rosemary/src/objcexc.rs b/crates/rosemary/src/objcexc.rs
+index 956021cd55c4d6e900a228036cc919b4fd284266..34de4696b78c05d57b5ca0e0ba991279e91f8339 100644
+--- a/crates/rosemary/src/objcexc.rs
++++ b/crates/rosemary/src/objcexc.rs
+@@ -110,7 +110,9 @@ pub fn personality_from_runtime(flavor: crate::cxxlib::Flavor) -> Option<u64> {
+     let exports = flavor.exports_for(&bytes).ok()?;
+     // Read as its own image would map it, at slide zero; the routine is code
+     // in that image and the address is where the guest's copy of it lands.
+-    exports.get("___gxx_personality_v0").and_then(|e| e.address(0))
++    exports
++        .get("___gxx_personality_v0")
++        .and_then(|e| e.address(0))
+ }
+ 
+ /// Publish `_OBJC_EHTYPE_id` on every image whose link left it missing.
+@@ -148,7 +150,10 @@ pub fn publish_root_record<M: machish::memory::Regions>(
+                 "_OBJC_EHTYPE_id" => id,
+                 _ => continue,
+             };
+-            if memory.write(missing.slot_va, &record.to_le_bytes()).is_err() {
++            if memory
++                .write(missing.slot_va, &record.to_le_bytes())
++                .is_err()
++            {
+                 continue;
+             }
+             satisfied.push((i, record));
+diff --git a/crates/rosemary/src/startup.rs b/crates/rosemary/src/startup.rs
+index 8a471a61b934535b53005ed88991acfbfb0ed8c6..9ffa0b5ba6a3ea1e566bb2aa6ae5c893816e1e80 100644
+--- a/crates/rosemary/src/startup.rs
++++ b/crates/rosemary/src/startup.rs
+@@ -68,6 +68,11 @@ pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
+     // a clean one - after this line every write to it is the guest's own.
+     crate::thread::clear_errno();
+     fill_dyld_sections(exec);
++    // Mach allocations go in the main image's window: a guest that writes a
++    // 32-bit relative jump to a trampoline needs it within reach, as on Darwin.
++    if let Some(root) = exec.report().root() {
++        darwin::mach::local::set_anchor(root.base);
++    }
+     run_initializers(exec)?;
+     let status = exec.enter_main()?;
+     // `exit(main(...))`, as dyld's start does: the main thread's thread-local
+diff --git a/crates/security/src/lib.rs b/crates/security/src/lib.rs
+index d5e2638df2209d642e7e28bf7d67c5632e4adb54..05f60ba84fe3b2f02105195e36e2ab14bdba24cd 100644
+--- a/crates/security/src/lib.rs
++++ b/crates/security/src/lib.rs
+@@ -1,7 +1,7 @@
+ pub mod codesign;
+ pub mod keychain;
+-pub mod task;
+ pub mod securetransport;
++pub mod task;
+ pub mod trust;
+ 
+ exports::group! {
+diff --git a/crates/security/src/securetransport.rs b/crates/security/src/securetransport.rs
+index 6fbeb04ad270c21ff69a40708454b6d4dc8f9504..55bc06feeaee0ef7c194cdbb8de68c2e18336a16 100644
+--- a/crates/security/src/securetransport.rs
++++ b/crates/security/src/securetransport.rs
+@@ -214,7 +214,8 @@ struct Body {
+ fn class() -> &'static objc::class::Class {
+     static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+     let pointer = *CLASS.get_or_init(|| {
+-        let class = corefoundation::base::register(c"__R3SSLContext", None, size_of::<Body>(), true);
++        let class =
++            corefoundation::base::register(c"__R3SSLContext", None, size_of::<Body>(), true);
+         class.replace_method(
+             objc::sel::get("dealloc"),
+             dealloc as *const c_void,
+@@ -370,11 +371,7 @@ pub unsafe extern "C" fn SSLSetProtocolVersionMin(ctx: CFTypeRef, _version: i32)
+ /// # Safety
+ ///
+ /// `ctx` is null or a live context.
+-pub unsafe extern "C" fn SSLSetSessionOption(
+-    ctx: CFTypeRef,
+-    _option: i32,
+-    _value: u8,
+-) -> OSStatus {
++pub unsafe extern "C" fn SSLSetSessionOption(ctx: CFTypeRef, _option: i32, _value: u8) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+     if unsafe { connection(ctx) }.is_some() {
+         OK
+@@ -514,11 +511,7 @@ pub unsafe extern "C" fn SSLRead(
+         // SAFETY: writable, per the caller.
+         unsafe { processed.write(written) };
+     }
+-    if written == 0 {
+-        WOULD_BLOCK
+-    } else {
+-        OK
+-    }
++    if written == 0 { WOULD_BLOCK } else { OK }
+ }
+ 
+ /// `OSStatus SSLWrite(SSLContextRef, const void *, size_t, size_t *)`.
+@@ -599,10 +592,7 @@ pub unsafe extern "C" fn SSLClose(ctx: CFTypeRef) -> OSStatus {
+ /// # Safety
+ ///
+ /// `ctx` is null or a live context; `io` is null or writable.
+-pub unsafe extern "C" fn SSLGetConnection(
+-    ctx: CFTypeRef,
+-    io: *mut *mut c_void,
+-) -> OSStatus {
++pub unsafe extern "C" fn SSLGetConnection(ctx: CFTypeRef, io: *mut *mut c_void) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+     let Some(connection) = (unsafe { connection(ctx) }) else {
+         return PARAM;
+@@ -778,10 +768,7 @@ pub unsafe extern "C" fn SSLGetEnabledCiphers(
+ /// # Safety
+ ///
+ /// `ctx` is null or a live context; `count` is null or writable.
+-pub unsafe extern "C" fn SSLGetNumberEnabledCiphers(
+-    ctx: CFTypeRef,
+-    count: *mut usize,
+-) -> OSStatus {
++pub unsafe extern "C" fn SSLGetNumberEnabledCiphers(ctx: CFTypeRef, count: *mut usize) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+     let Some(connection) = (unsafe { connection(ctx) }) else {
+         return PARAM;
+@@ -830,7 +817,13 @@ pub unsafe extern "C" fn SSLCopyPeerTrust(ctx: CFTypeRef, trust: *mut CFTypeRef)
+     let chain: Vec<Vec<u8>> = connection
+         .tls
+         .as_ref()
+-        .map(|tls| tls.peer_certificates().unwrap_or_default().iter().map(|c| c.as_ref().to_vec()).collect())
++        .map(|tls| {
++            tls.peer_certificates()
++                .unwrap_or_default()
++                .iter()
++                .map(|c| c.as_ref().to_vec())
++                .collect()
++        })
+         .unwrap_or_default();
+     // SAFETY: writable, per the caller.
+     unsafe { trust.write(super::trust::new_trust(chain, String::new())) };
+diff --git a/crates/security/src/trust.rs b/crates/security/src/trust.rs
+index 507011d9d01ab6bb5955af0ad2cb42d49eaa710d..fc9f2f361055c7d1e67394ad4dbcc11318662334 100644
+--- a/crates/security/src/trust.rs
++++ b/crates/security/src/trust.rs
+@@ -442,7 +442,10 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
+         // SAFETY: as above.
+         match unsafe { payload(policy) } {
+             Some(Payload::BasicX509) => {}
+-            Some(Payload::Ssl { server, hostname: name }) => {
++            Some(Payload::Ssl {
++                server,
++                hostname: name,
++            }) => {
+                 if *server && !name.is_empty() {
+                     hostname = name.clone();
+                 }
+@@ -630,7 +633,10 @@ pub unsafe extern "C" fn SecTrustSetPolicies(trust: CFTypeRef, policies: CFTypeR
+         return PARAM;
+     }
+     // SAFETY: the caller's guarantee.
+-    let Some(Payload::Trust { hostname: current, .. }) = (unsafe { payload(trust) }) else {
++    let Some(Payload::Trust {
++        hostname: current, ..
++    }) = (unsafe { payload(trust) })
++    else {
+         return PARAM;
+     };
+     let mut hostname = String::new();
+@@ -639,7 +645,10 @@ pub unsafe extern "C" fn SecTrustSetPolicies(trust: CFTypeRef, policies: CFTypeR
+         // SAFETY: an element of a live array, or the object itself.
+         match unsafe { payload(policy) } {
+             Some(Payload::BasicX509) => {}
+-            Some(Payload::Ssl { server, hostname: name }) => {
++            Some(Payload::Ssl {
++                server,
++                hostname: name,
++            }) => {
+                 if *server && !name.is_empty() {
+                     hostname = name.clone();
+                 }
+@@ -656,10 +665,7 @@ pub unsafe extern "C" fn SecTrustSetPolicies(trust: CFTypeRef, policies: CFTypeR
+ /// # Safety
+ ///
+ /// `trust` is null or a live object.
+-pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(
+-    trust: CFTypeRef,
+-    only: u8,
+-) -> OSStatus {
++pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(trust: CFTypeRef, only: u8) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+     match unsafe { payload(trust) } {
+         Some(Payload::Trust { anchors_only, .. }) => {
+@@ -679,10 +685,7 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(
+ /// # Safety
+ ///
+ /// `trust` is null or a live object.
+-pub unsafe extern "C" fn SecTrustEvaluateWithError(
+-    trust: CFTypeRef,
+-    error: *mut CFTypeRef,
+-) -> u8 {
++pub unsafe extern "C" fn SecTrustEvaluateWithError(trust: CFTypeRef, error: *mut CFTypeRef) -> u8 {
+     if !error.is_null() {
+         // SAFETY: writable, per the caller.
+         unsafe { error.write(std::ptr::null()) };
+@@ -698,13 +701,7 @@ pub unsafe extern "C" fn SecTrustEvaluateWithError(
+     else {
+         return 0;
+     };
+-    if evaluate(
+-        chain,
+-        *options,
+-        hostname,
+-        anchors.as_deref(),
+-        *anchors_only,
+-    ) == result::UNSPECIFIED
++    if evaluate(chain, *options, hostname, anchors.as_deref(), *anchors_only) == result::UNSPECIFIED
+     {
+         1
+     } else {
+@@ -720,7 +717,10 @@ pub unsafe extern "C" fn SecTrustEvaluateWithError(
+ /// # Safety
+ ///
+ /// `trust` is null or a live object.
+-pub unsafe extern "C" fn SecTrustSetOCSPResponse(trust: CFTypeRef, _response: CFTypeRef) -> OSStatus {
++pub unsafe extern "C" fn SecTrustSetOCSPResponse(
++    trust: CFTypeRef,
++    _response: CFTypeRef,
++) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+     match unsafe { payload(trust) } {
+         Some(Payload::Trust { .. }) => SUCCESS,
+@@ -733,7 +733,10 @@ pub unsafe extern "C" fn SecTrustSetOCSPResponse(trust: CFTypeRef, _response: CF
+ /// # Safety
+ ///
+ /// `trust` is null or a live object.
+-pub unsafe extern "C" fn SecTrustSetNetworkFetchAllowed(trust: CFTypeRef, _allowed: u8) -> OSStatus {
++pub unsafe extern "C" fn SecTrustSetNetworkFetchAllowed(
++    trust: CFTypeRef,
++    _allowed: u8,
++) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+     match unsafe { payload(trust) } {
+         Some(Payload::Trust { .. }) => SUCCESS,
+@@ -756,7 +759,10 @@ pub unsafe extern "C" fn SecTrustSetAnchorCertificates(
+     anchors: CFTypeRef,
+ ) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+-    let Some(Payload::Trust { anchors: stored, .. }) = (unsafe { payload(trust) }) else {
++    let Some(Payload::Trust {
++        anchors: stored, ..
++    }) = (unsafe { payload(trust) })
++    else {
+         return PARAM;
+     };
+     if anchors.is_null() {
+@@ -859,13 +865,7 @@ pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OS
+     else {
+         return PARAM;
+     };
+-    let verdict = evaluate(
+-        chain,
+-        *options,
+-        hostname,
+-        anchors.as_deref(),
+-        *anchors_only,
+-    );
++    let verdict = evaluate(chain, *options, hostname, anchors.as_deref(), *anchors_only);
+     if !out.is_null() {
+         // SAFETY: writable, per the caller.
+         unsafe { out.write(verdict) };
+diff --git a/crates/starnix/src/process.rs b/crates/starnix/src/process.rs
+index 07222f5b37e6d40b09af82a332d36eeb702e6726..d19a8c7e6573121d8570e416f97e91c7a7d1d5aa 100644
+--- a/crates/starnix/src/process.rs
++++ b/crates/starnix/src/process.rs
+@@ -420,7 +420,11 @@ mod tests {
+         let alone = listed.as_ref().and_then(|listed| thread(me(), listed.tid));
+         blocker.wait();
+         other.join().unwrap();
+-        if cfg!(any(target_os = "linux", target_os = "macos", target_os = "freebsd")) {
++        if cfg!(any(
++            target_os = "linux",
++            target_os = "macos",
++            target_os = "freebsd"
++        )) {
+             let (listed, alone) = (listed.unwrap(), alone.unwrap());
+             assert_eq!(alone.tid, listed.tid);
+             assert_eq!(alone.name, listed.name);
+diff --git a/crates/starnix/src/sys/other.rs b/crates/starnix/src/sys/other.rs
+index be48d99a8852592d9d9513e3da30391a67571ef1..f0bea5982b8edcde7959e03b6e41ce8ed656279a 100644
+--- a/crates/starnix/src/sys/other.rs
++++ b/crates/starnix/src/sys/other.rs
+@@ -28,7 +28,8 @@ use crate::system::{CpuTicks, Memory, Swap};
+ 
+ fn exists(pid: i32) -> bool {
+     // SAFETY: signal zero only checks that the pid can be signalled.
+-    unsafe { libc::kill(pid, 0) == 0 } || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
++    unsafe { libc::kill(pid, 0) == 0 }
++    || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+ }
+ 
+ fn unsupported() -> io::Error {
+diff --git a/crates/webkit/src/compositor/tests.rs b/crates/webkit/src/compositor/tests.rs
+index cf21d7a477d39c49ddb2ca51abdebe8dc2346b82..f6f78ab259b48b8e9d59b7166bc2fd85c4b16a5b 100644
+--- a/crates/webkit/src/compositor/tests.rs
++++ b/crates/webkit/src/compositor/tests.rs
+@@ -383,7 +383,8 @@ fn focus_named_before_the_toplevel_commit_is_applied_when_it_arrives() {
+ }
+ 
+ /// The refresh rates of the outputs the surface is on.
+-fn on(client: &Client) -> Vec<i32> {    client
++fn on(client: &Client) -> Vec<i32> {
++    client
+         .on
+         .iter()
+         .filter_map(|id| client.refresh.get(id).copied())
+diff --git a/crates/webkit/src/configuration.rs b/crates/webkit/src/configuration.rs
+index 65f2d694ee612ab1b725c81065d2fbaf471b9142..0e5423275cf0043f2200e78a926bad5c6d79635e 100644
+--- a/crates/webkit/src/configuration.rs
++++ b/crates/webkit/src/configuration.rs
+@@ -257,12 +257,7 @@ unsafe extern "C" fn copy_configuration_with_zone(receiver: Id, _sel: Sel, _zone
+ /// and friends through [`crate::engine`], which answers from the frontend
+ /// bundle. The pair is recorded so a copy keeps it and so a later query finds
+ /// it, but the engine does not route through it.
+-unsafe extern "C" fn set_url_scheme_handler(
+-    receiver: Id,
+-    _sel: Sel,
+-    handler: Id,
+-    scheme: Id,
+-) {
++unsafe extern "C" fn set_url_scheme_handler(receiver: Id, _sel: Sel, handler: Id, scheme: Id) {
+     // SAFETY: a configuration.
+     let Some(configuration) = (unsafe { configuration(receiver) }) else {
+         return;
+@@ -284,11 +279,7 @@ unsafe extern "C" fn set_url_scheme_handler(
+ }
+ 
+ /// `-urlSchemeHandlerForURLScheme:`: the object registered for `scheme`.
+-unsafe extern "C" fn url_scheme_handler_for_url_scheme(
+-    receiver: Id,
+-    _sel: Sel,
+-    scheme: Id,
+-) -> Id {
++unsafe extern "C" fn url_scheme_handler_for_url_scheme(receiver: Id, _sel: Sel, scheme: Id) -> Id {
+     // SAFETY: a configuration.
+     let Some(configuration) = (unsafe { configuration(receiver) }) else {
+         return std::ptr::null_mut();
+@@ -314,9 +305,7 @@ unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key:
+     };
+     let preferences = unsafe {
+         get_or_make(&mut configuration.preferences, || {
+-            new_object(
+-                objc::class::lookup(c"WKPreferences").expect("registered during bootstrap"),
+-            )
++            new_object(objc::class::lookup(c"WKPreferences").expect("registered during bootstrap"))
+         })
+     };
+     if preferences.is_null() {
+@@ -324,9 +313,7 @@ unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key:
+     }
+     // SAFETY: a live dictionary, and the two keys it understands.
+     // SAFETY: a live preferences object and two objects.
+-    unsafe {
+-        send!(preferences, "setValue:forKey:", value => Id, key => Id; ())
+-    };
++    unsafe { send!(preferences, "setValue:forKey:", value => Id, key => Id; ()) };
+ }
+ 
+ macro_rules! object_property {
+@@ -387,11 +374,7 @@ unsafe extern "C" fn application_name(receiver: Id, _sel: Sel) -> Id {
+ /// wry configures this on every Tauri window. WebKitGTK has no per-config
+ /// autoplay mask and its own gesture policy, so record the value and let the
+ /// engine keep that policy.
+-unsafe extern "C" fn set_media_types_requiring_user_action(
+-    receiver: Id,
+-    _sel: Sel,
+-    value: usize,
+-) {
++unsafe extern "C" fn set_media_types_requiring_user_action(receiver: Id, _sel: Sel, value: usize) {
+     // SAFETY: a configuration.
+     if let Some(c) = unsafe { configuration(receiver) } {
+         c.media_types_requiring_user_action = value;
+@@ -410,7 +393,12 @@ unsafe extern "C" fn media_types_requiring_user_action(receiver: Id, _sel: Sel)
+ /// `object` must be null or an object this runtime allocated.
+ pub unsafe fn scheme_names(object: Id) -> Vec<String> {
+     unsafe { configuration(object) }
+-        .map(|c| c.url_scheme_handlers.iter().map(|(name, _)| name.clone()).collect())
++        .map(|c| {
++            c.url_scheme_handlers
++                .iter()
++                .map(|(name, _)| name.clone())
++                .collect()
++        })
+         .unwrap_or_default()
+ }
+ 

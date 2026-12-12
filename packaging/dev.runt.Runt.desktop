@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Runt
+Comment=Run macOS Roblox on Linux
+Exec=runt
+Icon=dev.runt.Runt
+Terminal=false
+Type=Application
+Categories=Game;Utility;
+Keywords=roblox;rosemary;launcher;emulator;
+StartupWMClass=dev.runt.Runt

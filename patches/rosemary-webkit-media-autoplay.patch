@@ -1,0 +1,51 @@
+diff --git a/crates/webkit/src/configuration.rs b/crates/webkit/src/configuration.rs
+index 93982fdb1aacb6350a16f0fa0ef24c730ad8505c..45101685f651b292490e2b993323bf7e11b9a300 100644
+--- a/crates/webkit/src/configuration.rs
++++ b/crates/webkit/src/configuration.rs
+@@ -15,6 +15,9 @@ pub struct Configuration {
+     data_store: usize,
+     preferences: usize,
+     pub application_name: Option<String>,
++    /// `WKAudiovisualMediaTypes` the guest requires a gesture for. WebKitGTK
++    /// applies its own autoplay policy, so this is only stored for round-trip.
++    media_types_requiring_user_action: usize,
+     /// Custom URL schemes and the handler objects registered for them, retained.
+     pub url_scheme_handlers: Vec<(String, usize)>,
+ }
+@@ -379,6 +382,27 @@ unsafe extern "C" fn application_name(receiver: Id, _sel: Sel) -> Id {
+     }
+ }
+ 
++/// `-setMediaTypesRequiringUserActionForPlayback:` / its getter.
++///
++/// wry configures this on every Tauri window. WebKitGTK has no per-config
++/// autoplay mask and its own gesture policy, so record the value and let the
++/// engine keep that policy.
++unsafe extern "C" fn set_media_types_requiring_user_action(
++    receiver: Id,
++    _sel: Sel,
++    value: usize,
++) {
++    // SAFETY: a configuration.
++    if let Some(c) = unsafe { configuration(receiver) } {
++        c.media_types_requiring_user_action = value;
++    }
++}
++
++unsafe extern "C" fn media_types_requiring_user_action(receiver: Id, _sel: Sel) -> usize {
++    // SAFETY: a configuration.
++    unsafe { configuration(receiver) }.map_or(0, |c| c.media_types_requiring_user_action)
++}
++
+ /// The configuration's content controller, for a view being made with it.
+ ///
+ /// # Safety
+@@ -716,6 +740,8 @@ pub fn install() {
+         "setPreferences:" => set_preferences, c"v24@0:8@16";
+         "applicationNameForUserAgent" => application_name, c"@16@0:8";
+         "setApplicationNameForUserAgent:" => set_application_name, c"v24@0:8@16";
++        "mediaTypesRequiringUserActionForPlayback" => media_types_requiring_user_action, c"Q16@0:8";
++        "setMediaTypesRequiringUserActionForPlayback:" => set_media_types_requiring_user_action, c"v24@0:8Q16";
+         "setURLSchemeHandler:forURLScheme:" => set_url_scheme_handler, c"v32@0:8@16@24";
+         "urlSchemeHandlerForURLScheme:" => url_scheme_handler_for_url_scheme, c"@24@0:8@16";
+         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";

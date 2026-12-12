@@ -1,0 +1,281 @@
+diff --git a/crates/machish/src/loader.rs b/crates/machish/src/loader.rs
+index aa93e6acce38172fe311dc922cbe0aa8cde3b4b6..d13a0b7b8668ef652c0f5d6f8787aab825301738 100644
+--- a/crates/machish/src/loader.rs
++++ b/crates/machish/src/loader.rs
+@@ -77,6 +77,10 @@ struct Collected {
+     rpaths: Vec<String>,
+     /// Dependencies the source added, which are not in the load commands.
+     implied: Vec<String>,
++    /// Indices in the collected list of the images this one was linked
++    /// against, in load-command order. The index is what initializer ordering
++    /// needs; install names can be ambiguous when two names reach one image.
++    dependencies: Vec<usize>,
+ }
+ 
+ /// What phase 2 produced for one image.
+@@ -220,6 +224,7 @@ impl<S: MachSpec + 'static> Loader<S> {
+                 .chain(self.inherited_rpaths.iter().cloned())
+                 .collect(),
+             implied: self.inserted.clone(),
++            dependencies: Vec::new(),
+         }];
+         if !self.policy.load_dependencies {
+             return Ok(images);
+@@ -260,6 +265,7 @@ impl<S: MachSpec + 'static> Loader<S> {
+             };
+             next += 1;
+ 
++            let mut edges: Vec<usize> = Vec::new();
+             for (install_name, kind) in deps {
+                 let ctx = PathContext {
+                     executable: Some(self.executable.as_deref().unwrap_or(root_path)),
+@@ -268,6 +274,17 @@ impl<S: MachSpec + 'static> Loader<S> {
+                 };
+                 let candidates = expand(&install_name, &ctx);
+ 
++                // A name already loaded is a dependency edge too. `visited`
++                // alone would drop the relation, and initializer order needs it:
++                // Roblox and MacSploit both name libc++, and MacSploit's
++                // constructors use what libc++'s must have initialized first.
++                if let Some(index) = images.iter().position(|i| {
++                    i.path == install_name
++                        || i.requested_as.iter().any(|name| name == &install_name)
++                }) {
++                    edges.push(index);
++                    continue;
++                }
+                 if visited.iter().any(|v| v == &install_name) {
+                     continue;
+                 }
+@@ -292,14 +309,18 @@ impl<S: MachSpec + 'static> Loader<S> {
+                     // fallback.
+                     continue;
+                 };
+-                if let Some(loaded) = images.iter_mut().find(|i| i.path == fetched.path) {
++                if let Some(index) = images.iter().position(|i| i.path == fetched.path) {
+                     // Another name for an image already loaded, which binds
+                     // against that name have to find.
+-                    loaded.requested_as.push(install_name.clone());
++                    images[index].requested_as.push(install_name.clone());
++                    edges.push(index);
+                     visited.push(install_name);
+                     continue;
+                 }
+                 if visited.iter().any(|v| v == &fetched.path) {
++                    if let Some(index) = images.iter().position(|i| i.path == fetched.path) {
++                        edges.push(index);
++                    }
+                     continue;
+                 }
+                 visited.push(install_name.clone());
+@@ -319,8 +340,13 @@ impl<S: MachSpec + 'static> Loader<S> {
+                     requested_as: alloc::vec![install_name],
+                     rpaths: inherited,
+                     implied: fetched.implied,
++                    dependencies: Vec::new(),
+                 });
++                edges.push(images.len() - 1);
+             }
++            // The image whose dependencies these are is the one `next` just
++            // moved past.
++            images[next - 1].dependencies = edges;
+         }
+         Ok(images)
+     }
+@@ -400,7 +426,7 @@ impl<S: MachSpec + 'static> Loader<S> {
+         let main = mapped.first().map(|m| (&m.exports, m.slide));
+ 
+         let mut report = LinkReport::default();
+-        for m in mapped {
++        for (c, m) in collected.iter().zip(mapped) {
+             let (encoding, mut fixups) = decode_image(&m.obj)?;
+             // Extensions see the decoded stream before anything is resolved,
+             // which is the only point at which rewriting an import is still
+@@ -439,6 +465,7 @@ impl<S: MachSpec + 'static> Loader<S> {
+                 missing: outcome.missing,
+                 rebases: outcome.rebases,
+                 initializers: Vec::new(),
++                dependencies: c.dependencies.clone(),
+                 terminators: Vec::new(),
+                 dyld_data: None,
+                 interpositions: Vec::new(),
+diff --git a/crates/machish/src/report.rs b/crates/machish/src/report.rs
+index 3e2a5a6784aa3cb713a863580096d0644f938eb8..9186a25d70a0f76cfa71b7184068b0975c4e4ffc 100644
+--- a/crates/machish/src/report.rs
++++ b/crates/machish/src/report.rs
+@@ -98,6 +98,10 @@ pub struct ImageReport {
+     /// Collected, never called - running them means executing guest code, which
+     /// is the driver's job.
+     pub initializers: Vec<Word>,
++    /// Indices in [`LinkReport::images`] of the images this one was linked
++    /// against, in load-command order. Initializer order needs the edges these
++    /// name; install names alone are ambiguous when two names reach one image.
++    pub dependencies: Vec<usize>,
+     /// Slid VAs of `S_MOD_TERM_FUNC_POINTERS` entries. Reported, never run.
+     pub terminators: Vec<Word>,
+     /// What the image's `__DATA,__interpose` section asks for, decoded and not
+@@ -242,6 +246,38 @@ impl LinkReport {
+         self.images.first()
+     }
+ 
++    /// Image indices in the order dyld runs their initializers: every image's
++    /// dependencies before the image itself, preserving load order among
++    /// siblings. A cycle, which a valid Mach-O cannot have, is broken at the
++    /// image that closes it.
++    pub fn initializer_order(&self) -> alloc::vec::Vec<usize> {
++        fn visit(
++            index: usize,
++            images: &[ImageReport],
++            state: &mut [u8],
++            out: &mut alloc::vec::Vec<usize>,
++        ) {
++            if state[index] != 0 {
++                return;
++            }
++            state[index] = 1;
++            for &dependency in &images[index].dependencies {
++                if dependency < images.len() {
++                    visit(dependency, images, state, out);
++                }
++            }
++            state[index] = 2;
++            out.push(index);
++        }
++
++        let mut state = alloc::vec![0u8; self.images.len()];
++        let mut out = alloc::vec::Vec::with_capacity(self.images.len());
++        for index in 0..self.images.len() {
++            visit(index, &self.images, &mut state, &mut out);
++        }
++        out
++    }
++
+     /// Every binding across every image.
+     pub fn bindings(&self) -> impl Iterator<Item = &BindingRecord> {
+         self.images.iter().flat_map(|i| i.bindings.iter())
+@@ -275,3 +311,53 @@ fn push_usize(s: &mut String, mut v: usize) {
+         s.push(b as char);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use alloc::string::ToString;
++    use alloc::vec;
++
++    fn image(name: &str, dependencies: Vec<usize>) -> ImageReport {
++        ImageReport {
++            name: name.to_string(),
++            dependencies,
++            ..ImageReport::default()
++        }
++    }
++
++    #[test]
++    fn initializers_follow_dependency_edges() {
++        // The shape that exposed this: `main` links libc++ and the payload
++        // directly, and the payload also links libc++. Breadth-first load order
++        // puts libc++ before the payload, so reversing it runs the payload's
++        // constructor while libc++'s streams are still zeroed.
++        let report = LinkReport {
++            images: vec![
++                image("main", vec![1, 2]),
++                image("libc++", vec![3]),
++                image("exploit", vec![1]),
++                image("libc++abi", Vec::new()),
++            ],
++        };
++        let order = report.initializer_order();
++        let at = |name: &str| {
++            order
++                .iter()
++                .position(|&index| report.images[index].name == name)
++                .unwrap()
++        };
++        assert!(at("libc++abi") < at("libc++"));
++        assert!(at("libc++") < at("exploit"));
++        assert!(at("exploit") < at("main"));
++    }
++
++    #[test]
++    fn a_cycle_does_not_repeat_an_image() {
++        let report = LinkReport {
++            images: vec![image("a", vec![1]), image("b", vec![0])],
++        };
++        let order = report.initializer_order();
++        assert_eq!(order.len(), 2);
++    }
++}
+diff --git a/crates/rosemary/src/dyld.rs b/crates/rosemary/src/dyld.rs
+index c445479e8747709ebe092095cfe351c83660e995..f70b33b0f9ce3ddb9758819780dbfcb9d702db95 100644
+--- a/crates/rosemary/src/dyld.rs
++++ b/crates/rosemary/src/dyld.rs
+@@ -1429,11 +1429,12 @@ fn run_terminators(image: &'static Image) {
+     let Some(exec) = crate::exec::active() else {
+         return;
+     };
+-    let terminators = image
+-        .report
+-        .images
+-        .iter()
+-        .flat_map(|i| i.terminators.iter().rev().copied());
++    let report = &image.report;
++    let order = report.initializer_order();
++    let terminators = order
++        .into_iter()
++        .rev()
++        .flat_map(|index| report.images[index].terminators.iter().rev().copied());
+     for term in terminators {
+         if let Err(e) = exec.call(term, &[]) {
+             eprintln!("rosemary: {}: terminator at {term:#x}: {e}", image.path);
+@@ -1513,12 +1514,11 @@ fn run_initializers(image: &'static Image) -> std::result::Result<(), String> {
+         return Err("no execution backend is active".to_string());
+     };
+     let (argc, argv, envp, apple) = exec.main_args();
+-    let initializers: Vec<u64> = image
+-        .report
+-        .images
+-        .iter()
+-        .rev()
+-        .flat_map(|i| i.initializers.iter().copied())
++    let report = &image.report;
++    let initializers: Vec<u64> = report
++        .initializer_order()
++        .into_iter()
++        .flat_map(|index| report.images[index].initializers.iter().copied())
+         .collect();
+     exec.expect_calls(&initializers);
+     for init in initializers {
+diff --git a/crates/rosemary/src/startup.rs b/crates/rosemary/src/startup.rs
+index 16c567c1179cda97f2de1a85f107cbaa40201377..8a471a61b934535b53005ed88991acfbfb0ed8c6 100644
+--- a/crates/rosemary/src/startup.rs
++++ b/crates/rosemary/src/startup.rs
+@@ -1,17 +1,19 @@
+ use crate::exec::Execution;
+ use crate::vm::VmError;
+ 
+-/// Run every initializer, in order.
++/// Run every initializer, in dyld's order.
+ pub fn run_initializers(exec: &dyn Execution) -> Result<usize, VmError> {
+     let (argc, argv, envp, apple) = exec.main_args();
+     let mut ran = 0;
+-    // Reverse load order: see the module note.
+-    let initializers: Vec<u64> = exec
+-        .report()
+-        .images
+-        .iter()
+-        .rev()
+-        .flat_map(|image| image.initializers.iter().copied())
++    // Dependencies before dependents. The report lists images in breadth-first
++    // load order, which is not that order when two direct dependencies have a
++    // dependency between them - MacSploit and libc++ are both linked by Roblox,
++    // and the payload's constructors use the C++ iostreams libc++ initializes.
++    let report = exec.report();
++    let initializers: Vec<u64> = report
++        .initializer_order()
++        .into_iter()
++        .flat_map(|image| report.images[image].initializers.iter().copied())
+         .collect();
+     exec.expect_calls(&initializers);
+     for init in initializers {

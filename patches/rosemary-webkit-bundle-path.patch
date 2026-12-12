@@ -1,0 +1,43 @@
+diff --git a/crates/webkit/src/web_view.rs b/crates/webkit/src/web_view.rs
+index 06e5e1b235e7903e37f3c1a88dba4e6b9ec73a82..6583928459d9a7ad728f10923437fb1efbdb3c56 100644
+--- a/crates/webkit/src/web_view.rs
++++ b/crates/webkit/src/web_view.rs
+@@ -2292,7 +2292,7 @@ fn servable_base(url: &str) -> String {
+     if matches!(scheme, "file" | "http" | "https" | "about" | "data") {
+         return host_url(url);
+     }
+-    let guest_dir = match bare_guest_executable() {
++    let guest_dir = match bare_guest_executable().or_else(guest_bundle_path) {
+         Some(path) => format!("{path}{ASSETS}"),
+         None => format!("/Applications/Opiumware.app{ASSETS}"),
+     };
+@@ -2316,6 +2316,29 @@ fn bare_guest_executable() -> Option<String> {
+     bundle.ends_with(".app").then(|| bundle.to_string())
+ }
+ 
++/// The guest path of the running application's bundle, from `NSBundle`.
++///
++/// [`bare_guest_executable`] cannot answer inside this process when Rosemary
++/// is a nix-store binary or otherwise outside the prefix. Foundation records
++/// the guest executable path separately, and `+[NSBundle mainBundle]` reports
++/// the `.app` it belongs to, which is exactly the bundle whose `_up_` assets a
++/// Tauri page resolves against.
++fn guest_bundle_path() -> Option<String> {
++    // SAFETY: `NSBundle` is registered by Foundation, and both messages are
++    // Apple's own class and instance methods.
++    let bundle = unsafe {
++        let class = objc::class::lookup(c"NSBundle")?;
++        send!(objc::class::ptr(class) as Id, "mainBundle"; Id)
++    };
++    if bundle.is_null() {
++        return None;
++    }
++    // SAFETY: an `NSBundle`; `-bundlePath` answers an `NSString`.
++    let path = unsafe { send!(bundle, "bundlePath"; Id) };
++    let text = engine::text_of(path);
++    (!text.is_empty()).then_some(text)
++}
++
+ /// The custom-scheme URL a page under a bundle's asset directory answers to.
+ ///
+ /// [`servable_base`] loads the guest's custom-scheme pages (`tauri://...`) as

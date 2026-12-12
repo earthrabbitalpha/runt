@@ -1,0 +1,24 @@
+diff --git a/crates/appkit/src/menu.rs b/crates/appkit/src/menu.rs
+index fb36f8339717839a22ee289b0cb7b0a02860242f..811906b7514b2d45f70f00372da541d41505f5ed 100644
+--- a/crates/appkit/src/menu.rs
++++ b/crates/appkit/src/menu.rs
+@@ -728,6 +728,10 @@ unsafe extern "C" fn add_item_with_title(
+ 
+ unsafe extern "C" fn ignored_width(_receiver: Id, _sel: Sel, _width: f64) {}
+ 
++/// `-cancelTracking` and `-cancelTrackingWithoutAnimation`: menus here are not
++/// driven by an NSMenu tracking loop, so there is nothing to cancel.
++unsafe extern "C" fn ignored_no_args(_receiver: Id, _sel: Sel) {}
++
+ unsafe extern "C" fn zero_width(_receiver: Id, _sel: Sel) -> f64 {
+     0.0
+ }
+@@ -778,6 +782,8 @@ pub(crate) fn install() {
+         "setMinimumWidth:" => ignored_width, c"v24@0:8d16";
+         "minimumWidth" => zero_width, c"d16@0:8";
+         "update" => update, c"v16@0:8";
++        "cancelTracking" => ignored_no_args, c"v16@0:8";
++        "cancelTrackingWithoutAnimation" => ignored_no_args, c"v16@0:8";
+         "performKeyEquivalent:" => perform_key_equivalent, c"c24@0:8@16";
+         "performActionForItemAtIndex:" => perform_action_for_item_at_index, c"v24@0:8q16";
+         "setSubmenu:forItem:" => ignored_object, c"v32@0:8@16@24";

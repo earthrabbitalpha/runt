@@ -1,0 +1,159 @@
+diff --git a/crates/security/src/securetransport.rs b/crates/security/src/securetransport.rs
+index 5084ebedcfd161414e8d9d13dc08600891498f06..6fbeb04ad270c21ff69a40708454b6d4dc8f9504 100644
+--- a/crates/security/src/securetransport.rs
++++ b/crates/security/src/securetransport.rs
+@@ -60,6 +60,8 @@ struct Connection {
+     outbound: Vec<u8>,
+     /// Suites the caller asked for; Rustls chooses from its own set.
+     ciphers: Vec<u16>,
++    /// Protocols the caller offered through `SSLSetALPNProtocols`.
++    alpn: Vec<Vec<u8>>,
+     tls: Option<rustls::ClientConnection>,
+ }
+ 
+@@ -186,18 +188,21 @@ fn roots() -> &'static std::sync::Arc<rustls::RootCertStore> {
+     })
+ }
+ 
++fn config_with_alpn(alpn: &[Vec<u8>]) -> std::sync::Arc<rustls::ClientConfig> {
++    let provider = rustls::crypto::ring::default_provider();
++    let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
++        .with_safe_default_protocol_versions()
++        .expect("the ring provider supports the default TLS versions")
++        .with_root_certificates(roots().clone())
++        .with_no_client_auth();
++    config.alpn_protocols = alpn.to_vec();
++    std::sync::Arc::new(config)
++}
++
+ fn config() -> &'static std::sync::Arc<rustls::ClientConfig> {
+     static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
+         std::sync::OnceLock::new();
+-    CONFIG.get_or_init(|| {
+-        let provider = rustls::crypto::ring::default_provider();
+-        let config = rustls::ClientConfig::builder_with_provider(provider.into())
+-            .with_safe_default_protocol_versions()
+-            .expect("the ring provider supports the default TLS versions")
+-            .with_root_certificates(roots().clone())
+-            .with_no_client_auth();
+-        std::sync::Arc::new(config)
+-    })
++    CONFIG.get_or_init(|| config_with_alpn(&[]))
+ }
+ 
+ #[repr(C)]
+@@ -278,6 +283,7 @@ pub unsafe extern "C" fn SSLCreateContext(
+         io: std::ptr::null_mut(),
+         outbound: Vec::new(),
+         ciphers: Vec::new(),
++        alpn: Vec::new(),
+         tls: None,
+     })
+ }
+@@ -396,7 +402,11 @@ pub unsafe extern "C" fn SSLHandshake(ctx: CFTypeRef) -> OSStatus {
+         let Ok(name) = ServerName::try_from(connection.server_name.clone()) else {
+             return PEER_HANDSHAKE_FAIL;
+         };
+-        match rustls::ClientConnection::new(config().clone(), name) {
++        let config = match connection.alpn.is_empty() {
++            true => config().clone(),
++            false => config_with_alpn(&connection.alpn),
++        };
++        match rustls::ClientConnection::new(config, name) {
+             Ok(tls) => connection.tls = Some(tls),
+             Err(_) => return INTERNAL,
+         }
+@@ -622,6 +632,83 @@ pub unsafe extern "C" fn SSLSetProtocolVersionMax(ctx: CFTypeRef, _version: i32)
+     }
+ }
+ 
++/// `OSStatus SSLSetALPNProtocols(SSLContextRef, const CFArrayRef)`.
++///
++/// Records the protocols for the handshake's Rustls configuration. ALPN selects
++/// an application protocol inside TLS and is not a security control; the chain
++/// and hostname checks are unchanged.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context, and `protocols` is null or a `CFArray` of
++/// strings.
++pub unsafe extern "C" fn SSLSetALPNProtocols(ctx: CFTypeRef, protocols: CFTypeRef) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if protocols.is_null() {
++        connection.alpn.clear();
++        return OK;
++    }
++    // SAFETY: a `CFArray`, per the caller.
++    let count = unsafe { corefoundation::api::CFArrayGetCount(protocols) };
++    if count < 0 {
++        return PARAM;
++    }
++    let mut alpn = Vec::with_capacity(count as usize);
++    for index in 0..count {
++        // SAFETY: an index inside the array's own count.
++        let value = unsafe { corefoundation::api::CFArrayGetValueAtIndex(protocols, index) };
++        // SAFETY: null or a string; anything else is skipped below.
++        let Some(string) = (unsafe { corefoundation::string::as_string(value) }) else {
++            continue;
++        };
++        let bytes = string.utf8();
++        if !bytes.is_empty() {
++            alpn.push(bytes);
++        }
++    }
++    connection.alpn = alpn;
++    OK
++}
++
++/// `OSStatus SSLSetPeerID(SSLContextRef, const void *, size_t)`.
++///
++/// Session resumption is an optimisation; this runtime starts a fresh session.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLSetPeerID(
++    ctx: CFTypeRef,
++    _peer_id: *const c_void,
++    _length: usize,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    if unsafe { connection(ctx) }.is_some() {
++        OK
++    } else {
++        PARAM
++    }
++}
++
++/// `OSStatus SSLSetSessionTicketsEnabled(SSLContextRef, Boolean)`.
++///
++/// Accepted and ignored for the same reason as [`SSLSetPeerID`].
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLSetSessionTicketsEnabled(ctx: CFTypeRef, _enabled: u8) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    if unsafe { connection(ctx) }.is_some() {
++        OK
++    } else {
++        PARAM
++    }
++}
++
+ /// `OSStatus SSLSetEnabledCiphers(SSLContextRef, const SSLCipherSuite *,
+ /// size_t)`.
+ ///
+@@ -798,6 +885,9 @@ exports::exports! {
+         "SSLSetConnection" => SSLSetConnection,
+         "SSLGetConnection" => SSLGetConnection,
+         "SSLSetPeerDomainName" => SSLSetPeerDomainName,
++        "SSLSetALPNProtocols" => SSLSetALPNProtocols,
++        "SSLSetPeerID" => SSLSetPeerID,
++        "SSLSetSessionTicketsEnabled" => SSLSetSessionTicketsEnabled,
+         "SSLSetProtocolVersionMin" => SSLSetProtocolVersionMin,
+         "SSLSetProtocolVersionMax" => SSLSetProtocolVersionMax,
+         "SSLSetSessionOption" => SSLSetSessionOption,

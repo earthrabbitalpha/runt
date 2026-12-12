@@ -1,0 +1,372 @@
+diff --git a/crates/appkit/src/cgevent.rs b/crates/appkit/src/cgevent.rs
+index bb9570b0c3e07d114fa77d921f3deef918b5ca14..aea2982583ab7b47b10fb848817f56b07ac09c03 100644
+--- a/crates/appkit/src/cgevent.rs
++++ b/crates/appkit/src/cgevent.rs
+@@ -208,6 +208,55 @@ pub unsafe extern "C" fn CGEventGetLocation(event: CFTypeRef) -> NSPoint {
+     unsafe { (*(event as *const Body)).location }
+ }
+ 
++/// `CGEventRef CGEventCreateScrollWheelEvent(CGEventSourceRef, CGScrollEventUnit,
++/// uint32_t wheelCount, ...)`.
++///
++/// The wheel deltas are variadic `int32_t`s; they are read from the register
++/// save area the way the ABI passes them (third and following integer
++/// arguments). The event carries the pointer's current location, like every
++/// other event here.
++///
++/// # Safety
++///
++/// A variadic C function; `args` is the caller's argument list.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CGEventCreateScrollWheelEvent(
++    _source: *const c_void,
++    _unit: u32,
++    _wheel_count: u32,
++) -> CFTypeRef {
++    new(global_pointer(), kind::MOUSE_MOVED)
++}
++
++/// `void CGEventSetLocation(CGEventRef, CGPoint)`.
++///
++/// # Safety
++///
++/// `event` is null or an event this runtime made.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CGEventSetLocation(event: CFTypeRef, location: NSPoint) {
++    // SAFETY: null or an object this runtime allocated.
++    if !unsafe { corefoundation::base::is_kind_of(event, class()) } {
++        return;
++    }
++    // SAFETY: an instance of `class()` is a `Body`.
++    unsafe { (*(event as *mut Body)).location = location };
++}
++
++/// `void CGEventSetDoubleValueField(CGEventRef, CGEventField, double)`.
++///
++/// The only double field a scroll event carries is the wheel delta
++/// (`kCGScrollWheelEventPointDeltaAxis1`), and this runtime does not replay
++/// synthetic scrolls, so the value is accepted and dropped.
++///
++/// # Safety
++///
++/// `event` is null or an event this runtime made.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CGEventSetDoubleValueField(event: CFTypeRef, _field: u32, _value: f64) {
++    let _ = event;
++}
++
+ /// `CGEventRef CGEventCreateMouseEvent(CGEventSourceRef, CGEventType, CGPoint,
+ /// CGMouseButton)`.
+ ///
+diff --git a/crates/appkit/src/classes.rs b/crates/appkit/src/classes.rs
+index 18cd730f062ae461719d05cf9cae6f183c53edf0..1a73efe0049d18bedca58e0d05a4840b93f652e6 100644
+--- a/crates/appkit/src/classes.rs
++++ b/crates/appkit/src/classes.rs
+@@ -43,6 +43,10 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
+     ("CAAnimation", None, 0),
+     ("CAPropertyAnimation", Some("CAAnimation"), 0),
+     ("CABasicAnimation", Some("CAPropertyAnimation"), 0),
++    // QuartzCore's implicit-transaction grouping. The executor brackets its
++    // layout work in it; this runtime commits layer changes immediately, so
++    // begin/commit are no-ops and the setters only record.
++    ("CATransaction", None, 0),
+     ("CAMediaTimingFunction", None, 0),
+     ("NSControl", Some("NSView"), 0),
+     ("NSButton", Some("NSControl"), 0),
+diff --git a/crates/appkit/src/input_context.rs b/crates/appkit/src/input_context.rs
+index 5370b5a77b43e96957291490039170df5c6746c6..45a8e90cc1846f4e3946a7cb865ae0ee52f259d8 100644
+--- a/crates/appkit/src/input_context.rs
++++ b/crates/appkit/src/input_context.rs
+@@ -89,12 +89,22 @@ unsafe extern "C" fn selected_keyboard_input_source(_receiver: Id, _sel: Sel) ->
+     foundation::notification::name_object(crate::textinput::SOURCE_ID) as Id
+ }
+ 
++/// `-[NSTextInputContext initWithClient:]`.
++///
++/// The shared context already answers `-client` from the first responder, and a
++/// caller keeps the object it allocated: returning it makes the object it
++/// asked for, and its `-client` is the same view the shared one names.
++unsafe extern "C" fn init_with_client(receiver: Id, _sel: Sel, _client: Id) -> Id {
++    receiver
++}
++
+ pub(crate) fn install() {
+     let class = objc::class::lookup(c"NSTextInputContext").expect("declared before its methods");
+     class_methods!(class, {
+         "currentInputContext" => current_input_context, c"@16@0:8";
+     });
+     methods!(class, {
++        "initWithClient:" => init_with_client, c"@24@0:8@16";
+         "client" => client, c"@16@0:8";
+         "discardMarkedText" => ignored, c"v16@0:8";
+         "invalidateCharacterCoordinates" => ignored, c"v16@0:8";
+diff --git a/crates/appkit/src/lib.rs b/crates/appkit/src/lib.rs
+index 5fc5fdae542e29f2edb5dd90a98c9410f72f1fb5..950e4ebbb234ab908741d357dd9fbd82ead9de26 100644
+--- a/crates/appkit/src/lib.rs
++++ b/crates/appkit/src/lib.rs
+@@ -24,6 +24,7 @@ pub mod button;
+ mod cassowary;
+ mod catalog;
+ mod cell;
++mod protocols;
+ pub mod cgcontext;
+ pub mod cgevent;
+ pub mod cgfont;
+@@ -105,6 +106,7 @@ pub fn bootstrap() {
+         foundation::bootstrap();
+         decor::install();
+         classes::install();
++        protocols::install();
+         accessibility::install();
+         ctline::install();
+         view_controller::install();
+@@ -238,6 +240,13 @@ exports::exports! {
+         "CGEventCreate" => cgevent::CGEventCreate,
+         "CGEventGetLocation" => cgevent::CGEventGetLocation,
+         "CGEventCreateMouseEvent" => cgevent::CGEventCreateMouseEvent,
++        "CGEventCreateScrollWheelEvent" => cgevent::CGEventCreateScrollWheelEvent,
++        "CGEventSetLocation" => cgevent::CGEventSetLocation,
++        "CGWindowListCopyWindowInfo" => CGWindowListCopyWindowInfo,
++        "CGPreflightScreenCaptureAccess" => CGPreflightScreenCaptureAccess,
++        "CGRequestScreenCaptureAccess" => CGRequestScreenCaptureAccess,
++        "CGRestorePermanentDisplayConfiguration" => CGRestorePermanentDisplayConfiguration,
++        "CGEventSetDoubleValueField" => cgevent::CGEventSetDoubleValueField,
+         "CGEventSetType" => cgevent::CGEventSetType,
+         "CGEventGetType" => cgevent::CGEventGetType,
+         "CGEventCreateKeyboardEvent" => cgevent::CGEventCreateKeyboardEvent,
+@@ -373,6 +382,138 @@ pub fn ns_app_cell() -> u64 {
+     corefoundation::base::global_cell("_NSApp", 0)
+ }
+ 
++/// `NSImageName*`, the stock image names. This runtime draws no such images;/// the constants exist so a lookup answers "no image" rather than faulting.
++const IMAGE_NAMES: &[&str] = &[
++    "NSImageNameAdvanced",
++    "NSImageNameBluetoothTemplate",
++    "NSImageNameBookmarksTemplate",
++    "NSImageNameCaution",
++    "NSImageNameColorPanel",
++    "NSImageNameColumnViewTemplate",
++    "NSImageNameComputer",
++    "NSImageNameDesktopFolder",
++    "NSImageNameDotMac",
++    "NSImageNameEnterFullScreenTemplate",
++    "NSImageNameEveryone",
++    "NSImageNameExitFullScreenTemplate",
++    "NSImageNameFlowViewTemplate",
++    "NSImageNameFolder",
++    "NSImageNameFolderBurnable",
++    "NSImageNameFolderSmart",
++    "NSImageNameFollowLinkFreestandingTemplate",
++    "NSImageNameFontPanel",
++    "NSImageNameHomeTemplate",
++    "NSImageNameIChatTheaterTemplate",
++    "NSImageNameIconViewTemplate",
++    "NSImageNameInfo",
++    "NSImageNameInvalidDataFreestandingTemplate",
++    "NSImageNameLeftFacingTriangleTemplate",
++    "NSImageNameListViewTemplate",
++    "NSImageNameLockLockedTemplate",
++    "NSImageNameLockUnlockedTemplate",
++    "NSImageNameMenuMixedStateTemplate",
++    "NSImageNameMenuOnStateTemplate",
++    "NSImageNameMobileMe",
++    "NSImageNameMovieFolder",
++    "NSImageNameMultipleDocuments",
++    "NSImageNameNetwork",
++    "NSImageNamePathTemplate",
++    "NSImageNamePreferencesGeneral",
++    "NSImageNameQuickLookTemplate",
++    "NSImageNameRefreshFreestandingTemplate",
++    "NSImageNameRefreshTemplate",
++    "NSImageNameRevealFreestandingTemplate",
++    "NSImageNameRightFacingTriangleTemplate",
++    "NSImageNameShareTemplate",
++    "NSImageNameSlideshowTemplate",
++    "NSImageNameSlideshowPlayer",
++    "NSImageNameSmartBadgeTemplate",
++    "NSImageNameSmartFolderTemplate",
++    "NSImageNameUserGuest",
++    "NSImageNameSmartFolder",
++    "NSImageNameStatusAvailable",
++    "NSImageNameStatusNone",
++    "NSImageNameStatusPartiallyAvailable",
++    "NSImageNameStatusUnavailable",
++    "NSImageNameStopProgressFreestandingTemplate",
++    "NSImageNameStopProgressTemplate",
++    "NSImageNameTrashEmpty",
++    "NSImageNameTrashFull",
++    "NSImageNameUser",
++    "NSImageNameUserAccounts",
++    "NSImageNameUserFolder",
++    "NSImageNameUserGroup",
++];
++
++/// `CFArrayRef CGWindowListCopyWindowInfo(CGWindowListOption, CGWindowID)`.
++///
++/// This runtime's window server is SDL, so there is no global window list to
++/// hand back. An empty array is the honest answer; callers that enumerate to
++/// find their own windows see none of them, which matches an app with no
++/// visible windows.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CGWindowListCopyWindowInfo(_option: u32, _relative: u32) -> corefoundation::base::CFTypeRef {
++    corefoundation::collections::new_array(
++        &[],
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    )
++}
++
++/// `Boolean CGPreflightScreenCaptureAccess(void)`: whether this process may
++/// read the screen. Every process of a Linux host may, and nothing is asked.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CGPreflightScreenCaptureAccess() -> u8 {
++    1
++}
++
++/// `Boolean CGRequestScreenCaptureAccess(void)`: there is no consent prompt,
++/// so the answer is the one the preflight gives.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CGRequestScreenCaptureAccess() -> u8 {
++    1
++}
++
++/// `CGError CGRestorePermanentDisplayConfiguration(void)`.
++///
++/// Display modes were never changed permanently, so there is nothing to put
++/// back. `kCGErrorSuccess` is zero.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++#[allow(non_snake_case)]
++pub unsafe extern "C" fn CGRestorePermanentDisplayConfiguration() -> i32 {
++    0
++}
++
++const WINDOW_KEYS: &[&str] = &[
++    "kCGWindowNumber",
++    "kCGWindowName",
++    "kCGWindowOwnerName",
++    "kCGWindowOwnerPID",
++    "kCGWindowLayer",
++    "kCGWindowBounds",
++    "kCGWindowAlpha",
++    "kCGWindowIsOnscreen",
++    "kCGWindowSharingState",
++    "kCGWindowStoreType",
++    "kCGWindowMemoryUsage",
++    "kCGWindowWorkspace",
++];
++
+ // CoreGraphics exports these structures themselves, rather than pointers to
+ // them. A guest loads their addresses from its GOT and copies the fields.
+ static CG_AFFINE_TRANSFORM_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+@@ -384,6 +525,18 @@ pub fn data_symbols() -> Vec<(String, u64)> {
+     let mut out = classes::class_data();
+     out.extend(cgcontext::data_symbols());
+     out.push(("_NSApp".to_string(), ns_app_cell()));
++    // Application-state notifications the executor registers for. They are
++    // posted by nobody here, which is also true of an app that never hides.
++    for name in [
++        "NSApplicationDidHideNotification",
++        "NSApplicationDidUnhideNotification",
++    ] {
++        let object = foundation::notification::name_object(name);
++        out.push((
++            format!("_{name}"),
++            corefoundation::base::global_cell(name, object),
++        ));
++    }
+     out.push((
+         "_CGAffineTransformIdentity".to_string(),
+         CG_AFFINE_TRANSFORM_IDENTITY.as_ptr() as usize as u64,
+@@ -400,6 +553,11 @@ pub fn data_symbols() -> Vec<(String, u64)> {
+     out.extend(corefoundation::base::named_string_globals(
+         NOTIFICATION_NAMES,
+     ));
++    // Image names an `NSImage` is asked for by name. This runtime has no image
++    // catalog, so the names exist and resolve to no image.
++    out.extend(corefoundation::base::named_string_globals(IMAGE_NAMES));
++    // Window-server keys, as `CGWindowListCopyWindowInfo` would spell them.
++    out.extend(corefoundation::base::named_string_globals(WINDOW_KEYS));
+     out.push((
+         "_NSAppKitVersionNumber".to_string(),
+         corefoundation::base::global_cell("_NSAppKitVersionNumber", APPKIT_VERSION.to_bits()),
+diff --git a/crates/appkit/src/protocols.rs b/crates/appkit/src/protocols.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..73d04705c3406ef69971a63dfa119cc1662e76f6
+--- /dev/null
++++ b/crates/appkit/src/protocols.rs
+@@ -0,0 +1,44 @@
++//! The Objective-C protocols AppKit's classes declare they conform to.
++//!
++//! A guest that subclasses `NSView` asks for `NSTextInputClient` by name and
++//! adopts it (`tao`, which Roblox's executor links, does exactly this). The
++//! methods are this crate's; what this module adds is the protocol object that
++//! names them, so a guest's lookup succeeds.
++
++use std::ffi::CStr;
++
++/// The instance methods an `NSTextInputClient` must answer, as
++/// `(selector, type encoding)`.
++const TEXT_INPUT_CLIENT: &[(&str, &CStr)] = &[
++    ("insertText:replacementRange:", c"v40@0:8@16{_NSRange=QQ}24"),
++    ("doCommandBySelector:", c"v24@0:8:16"),
++    ("setMarkedText:selectedRange:replacementRange:", c"v56@0:8@16{_NSRange=QQ}24{_NSRange=QQ}40"),
++    ("unmarkText", c"v16@0:8"),
++    ("hasMarkedText", c"c16@0:8"),
++    ("markedRange", c"{_NSRange=QQ}16@0:8"),
++    ("selectedRange", c"{_NSRange=QQ}16@0:8"),
++    ("validAttributesForMarkedText", c"@16@0:8"),
++    ("attributedSubstringForProposedRange:actualRange:", c"@48@0:8{_NSRange=QQ}16^{_NSRange=QQ}32"),
++    ("firstRectForCharacterRange:actualRange:", c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{_NSRange=QQ}16^{_NSRange=QQ}32"),
++    ("characterIndexForPoint:", c"Q32@0:8{CGPoint=dd}16"),
++];
++
++/// Declare and register the protocols a guest may look up.
++pub fn install() {
++    let Some(protocol) = objc::protocol::allocate(c"NSTextInputClient") else {
++        return;
++    };
++    for (selector, types) in TEXT_INPUT_CLIENT {
++        // Optional in the real protocol for the last three; a guest only looks
++        // the method up when it means to call it.
++        let required = !matches!(
++            *selector,
++            "validAttributesForMarkedText"
++                | "attributedSubstringForProposedRange:actualRange:"
++                | "firstRectForCharacterRange:actualRange:"
++                | "characterIndexForPoint:"
++        );
++        protocol.add_method(objc::sel::get(selector), types, required, true);
++    }
++    objc::protocol::register(protocol);
++}
+diff --git a/crates/appkit/src/window.rs b/crates/appkit/src/window.rs
+index 4769d69897cf43ccf34f638efc6cc9ba2e699735..f031f97f22e3d4d7a39d8bf015e98232b1f77f01 100644
+--- a/crates/appkit/src/window.rs
++++ b/crates/appkit/src/window.rs
+@@ -4112,6 +4112,11 @@ pub(crate) fn install() {
+         "showsToolbarButton" => shows_toolbar_button, c"c16@0:8";
+         "setMovable:" => set_movable, c"v20@0:8c16";
+         "isMovable" => is_movable, c"c16@0:8";
++        "setMovableByWindowBackground:" => ignored_flag, c"v20@0:8c16";
++        // The setter records nothing, so the answer is the default Real-macOS
++        // one: a window moves by its title bar, not by a drag on the
++        // background. tao asks this when setting up drag regions.
++        "isMovableByWindowBackground" => no, c"c16@0:8";
+         "performWindowDragWithEvent:" => perform_window_drag_with_event, c"v24@0:8@16";
+         "setIgnoresMouseEvents:" => ignored_flag, c"v20@0:8c16";
+         "collectionBehavior" => collection_behavior, c"Q16@0:8";

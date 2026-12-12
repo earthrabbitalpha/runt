@@ -1,0 +1,1447 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d450d15b95f59f7a643bb6d0d9ea9030000830dc..be42c3495ae02f80d84b6d2d99ccf92a8c917061 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2859,9 +2859,9 @@ dependencies = [
+  "machish",
+  "objc",
+  "prefix",
++ "rustls",
+  "rustls-pki-types",
+  "rustls-webpki",
+- "webpki-roots",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index 463f22b9597116fd7c0187b24ae5f8466dbc7755..8392d75366b54959a306b4667dfc9dbe0725d41b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -57,6 +57,7 @@ rustls-pki-types = "1"
+ webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
+ webpki-roots = "1"
+ ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "cookies"] }
++rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+ static_init = "1.0.4"
+ owned_ttf_parser = "0.25"
+ tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+diff --git a/crates/security/Cargo.toml b/crates/security/Cargo.toml
+index 7574d66fe42faceb14f897d8fff41304b28b0a58..daa90cb9385f6065fc976216ac1aada9c1e87d37 100644
+--- a/crates/security/Cargo.toml
++++ b/crates/security/Cargo.toml
+@@ -16,7 +16,7 @@ foundation.workspace = true
+ getrandom.workspace = true
+ rustls-pki-types.workspace = true
+ webpki.workspace = true
+-webpki-roots.workspace = true
++rustls.workspace = true
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/security/src/lib.rs b/crates/security/src/lib.rs
+index 5def7dd73804ea805f43b65e9439389daff089c2..d5e2638df2209d642e7e28bf7d67c5632e4adb54 100644
+--- a/crates/security/src/lib.rs
++++ b/crates/security/src/lib.rs
+@@ -1,12 +1,14 @@
+ pub mod codesign;
+ pub mod keychain;
+ pub mod task;
++pub mod securetransport;
+ pub mod trust;
+ 
+ exports::group! {
+     codesign,
+     keychain,
+     task,
++    securetransport,
+     trust,
+ }
+ 
+diff --git a/crates/security/src/securetransport.rs b/crates/security/src/securetransport.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5084ebedcfd161414e8d9d13dc08600891498f06
+--- /dev/null
++++ b/crates/security/src/securetransport.rs
+@@ -0,0 +1,816 @@
++//! SecureTransport: the `SSL*` TLS client API, over Rustls.
++//!
++//! A guest that carries its own network stack (the Roblox executor does) opens a
++//! context, installs `SSLSetIOFuncs` callbacks, sets the peer's name, and drives
++//! a handshake with `SSLHandshake`. Rustls does the TLS work; guest callbacks
++//! move the bytes so a non-blocking caller sees `errSSLWouldBlock`.
++//!
++//! The server is always verified: against the host's roots, and against the
++//! name given to `SSLSetPeerDomainName`. There is no "skip verification" path.
++
++#![allow(non_snake_case)]
++
++use std::ffi::c_void;
++use std::io::{Read, Write};
++
++use corefoundation::base::CFTypeRef;
++use rustls_pki_types::{CertificateDer, ServerName};
++
++type OSStatus = i32;
++/// `errSSLParam`.
++const PARAM: OSStatus = -50;
++/// `noErr`.
++const OK: OSStatus = 0;
++/// `errSSLCrypto`.
++const CRYPTO: OSStatus = -9802;
++/// `errSSLWouldBlock`.
++const WOULD_BLOCK: OSStatus = -9803;
++/// `errSSLProtocol`.
++const PROTOCOL: OSStatus = -9807;
++/// `errSSLPeerHandshakeFail`.
++const PEER_HANDSHAKE_FAIL: OSStatus = -9812;
++/// `errSSLPeerCertUnknown`.
++const PEER_CERT_UNKNOWN: OSStatus = -9814;
++/// `errSSLInternal`.
++const INTERNAL: OSStatus = -9817;
++
++/// `kSSLConnected`.
++const STATE_CONNECTED: i32 = 2;
++/// `kSSLHandshake`.
++const STATE_HANDSHAKE: i32 = 1;
++/// `kSSLIdle`.
++const STATE_IDLE: i32 = 0;
++
++/// `OSStatus (*SSLReadFunc)(SSLConnectionRef, void *, size_t *)`.
++type ReadFunc = Option<unsafe extern "C" fn(*const c_void, *mut c_void, *mut usize) -> OSStatus>;
++/// `OSStatus (*SSLWriteFunc)(SSLConnectionRef, const void *, size_t *)`.
++type WriteFunc = Option<unsafe extern "C" fn(*const c_void, *const c_void, *mut usize) -> OSStatus>;
++
++/// Handshake steps tried per call before yielding `errSSLWouldBlock`.
++const HANDSHAKE_STEPS: usize = 8;
++/// Bytes read from the guest per step.
++const IO_BUFFER: usize = 64 * 1024;
++
++struct Connection {
++    server_name: String,
++    read: ReadFunc,
++    write: WriteFunc,
++    io: *mut c_void,
++    /// TLS output not yet accepted by the guest.
++    outbound: Vec<u8>,
++    /// Suites the caller asked for; Rustls chooses from its own set.
++    ciphers: Vec<u16>,
++    tls: Option<rustls::ClientConnection>,
++}
++
++impl Connection {
++    /// One guest read. `Err` carries the callback's refusal.
++    fn io_read(&mut self, buffer: &mut [u8]) -> Result<usize, OSStatus> {
++        let Some(read) = self.read else {
++            return Ok(0);
++        };
++        let mut count = buffer.len();
++        // SAFETY: the guest's callback, given its own connection reference and a
++        // writable buffer of the stated length.
++        let status = unsafe { read(self.io, buffer.as_mut_ptr() as *mut c_void, &mut count) };
++        match status {
++            OK | WOULD_BLOCK => Ok(count.min(buffer.len())),
++            other => Err(other),
++        }
++    }
++
++    /// Hand `data` to the guest; whatever it does not take stays queued.
++    fn io_write(&mut self, data: &[u8]) -> OSStatus {
++        let Some(write) = self.write else {
++            self.outbound.extend_from_slice(data);
++            return OK;
++        };
++        let mut left = data;
++        while !left.is_empty() {
++            let mut count = left.len();
++            // SAFETY: the guest's callback, its own connection reference, and a
++            // readable buffer of the stated length.
++            let status = unsafe { write(self.io, left.as_ptr() as *const c_void, &mut count) };
++            if status != OK && status != WOULD_BLOCK {
++                self.outbound.extend_from_slice(left);
++                return status;
++            }
++            if count == 0 {
++                break;
++            }
++            left = &left[count.min(left.len())..];
++        }
++        if !left.is_empty() {
++            self.outbound.extend_from_slice(left);
++        }
++        OK
++    }
++
++    /// Send queued TLS output to the guest.
++    fn flush(&mut self) -> OSStatus {
++        let queued = std::mem::take(&mut self.outbound);
++        self.io_write(&queued)
++    }
++
++    /// Move whatever the current handshake state wants written into `outbound`.
++    fn drain_tls(&mut self) {
++        let Some(tls) = self.tls.as_mut() else {
++            return;
++        };
++        let mut chunk = [0u8; IO_BUFFER];
++        loop {
++            match tls.write_tls(&mut &mut chunk[..]) {
++                Ok(0) | Err(_) => break,
++                Ok(n) => self.outbound.extend_from_slice(&chunk[..n]),
++            }
++        }
++    }
++
++    /// Give guest bytes to Rustls and process whatever became complete.
++    fn feed(&mut self, data: &[u8]) -> Result<(), OSStatus> {
++        let Some(tls) = self.tls.as_mut() else {
++            return Err(INTERNAL);
++        };
++        let mut cursor = data;
++        while !cursor.is_empty() {
++            match tls.read_tls(&mut cursor) {
++                Ok(0) => break,
++                Ok(_) => {
++                    tls.process_new_packets().map_err(|_| PEER_CERT_UNKNOWN)?;
++                }
++                Err(_) => return Err(PROTOCOL),
++            }
++        }
++        Ok(())
++    }
++
++    fn established(&self) -> bool {
++        self.tls.as_ref().is_some_and(|tls| !tls.is_handshaking())
++    }
++
++    /// Plaintext Rustls already holds for the caller. A settled connection
++    /// reports one byte so a caller polling the size keeps reading; what is
++    /// actually there is only known by reading, and `SSLRead` spends it.
++    fn buffered_plaintext(&self) -> usize {
++        if self.established() { 1 } else { 0 }
++    }
++}
++
++// A context is created, used and dropped by one guest thread at a time; the
++// handle is opaque and never shared inside the runtime.
++unsafe impl Send for Connection {}
++
++fn roots() -> &'static std::sync::Arc<rustls::RootCertStore> {
++    static ROOTS: std::sync::OnceLock<std::sync::Arc<rustls::RootCertStore>> =
++        std::sync::OnceLock::new();
++    ROOTS.get_or_init(|| {
++        use rustls_pki_types::pem::PemObject;
++        const BUNDLES: &[&str] = &[
++            "/etc/ssl/certs/ca-certificates.crt",
++            "/etc/pki/tls/certs/ca-bundle.crt",
++            "/etc/ssl/ca-bundle.pem",
++            "/etc/ssl/cert.pem",
++            "/usr/local/share/certs/ca-root-nss.crt",
++        ];
++        let named = std::env::var_os("SSL_CERT_FILE").map(std::path::PathBuf::from);
++        let pem = named
++            .into_iter()
++            .chain(BUNDLES.iter().map(std::path::PathBuf::from))
++            .find_map(|path| std::fs::read(path).ok())
++            .unwrap_or_default();
++        let mut store = rustls::RootCertStore::empty();
++        for der in CertificateDer::pem_slice_iter(&pem).filter_map(Result::ok) {
++            let _ = store.add(der);
++        }
++        std::sync::Arc::new(store)
++    })
++}
++
++fn config() -> &'static std::sync::Arc<rustls::ClientConfig> {
++    static CONFIG: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> =
++        std::sync::OnceLock::new();
++    CONFIG.get_or_init(|| {
++        let provider = rustls::crypto::ring::default_provider();
++        let config = rustls::ClientConfig::builder_with_provider(provider.into())
++            .with_safe_default_protocol_versions()
++            .expect("the ring provider supports the default TLS versions")
++            .with_root_certificates(roots().clone())
++            .with_no_client_auth();
++        std::sync::Arc::new(config)
++    })
++}
++
++#[repr(C)]
++struct Body {
++    isa: *const objc::class::Class,
++    connection: *mut Connection,
++}
++
++fn class() -> &'static objc::class::Class {
++    static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    let pointer = *CLASS.get_or_init(|| {
++        let class = corefoundation::base::register(c"__R3SSLContext", None, size_of::<Body>(), true);
++        class.replace_method(
++            objc::sel::get("dealloc"),
++            dealloc as *const c_void,
++            c"v16@0:8",
++        );
++        objc::class::ptr(class) as usize
++    });
++    // SAFETY: a class registered above and kept for the process.
++    unsafe {
++        objc::class::from_ptr(pointer as *const objc::class::Class).expect("an SSL context class")
++    }
++}
++
++unsafe extern "C" fn dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
++    // SAFETY: this class's layout, and the connection `SSLCreateContext` boxed.
++    unsafe {
++        let body = receiver as *mut Body;
++        if !(*body).connection.is_null() {
++            drop(Box::from_raw((*body).connection));
++        }
++        objc::arc::finalize(receiver);
++    }
++}
++
++fn new_handle(connection: Connection) -> CFTypeRef {
++    // SAFETY: `Body` is the registered layout.
++    let body = unsafe { corefoundation::base::allocate::<Body>(class()) };
++    if body.is_null() {
++        return std::ptr::null();
++    }
++    // SAFETY: a freshly allocated body, written once before publication.
++    unsafe { (*body).connection = Box::into_raw(Box::new(connection)) };
++    body as CFTypeRef
++}
++
++/// # Safety
++///
++/// `ctx` is null or a live context from [`SSLCreateContext`].
++unsafe fn connection<'a>(ctx: CFTypeRef) -> Option<&'a mut Connection> {
++    if ctx.is_null() || !unsafe { corefoundation::base::is_kind_of(ctx, class()) } {
++        return None;
++    }
++    let body = ctx as *mut Body;
++    if unsafe { (*body).connection.is_null() } {
++        return None;
++    }
++    // SAFETY: a body of this class, live for `'a`.
++    Some(unsafe { &mut *(*body).connection })
++}
++
++/// `SSLContextRef SSLCreateContext(CFAllocatorRef, SSLProtocolSide,
++/// SSLConnectionType)`.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SSLCreateContext(
++    _allocator: CFTypeRef,
++    _side: i32,
++    _kind: i32,
++) -> CFTypeRef {
++    new_handle(Connection {
++        server_name: String::new(),
++        read: None,
++        write: None,
++        io: std::ptr::null_mut(),
++        outbound: Vec::new(),
++        ciphers: Vec::new(),
++        tls: None,
++    })
++}
++
++/// `OSStatus SSLSetIOFuncs(SSLContextRef, SSLReadFunc, SSLWriteFunc)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; the callbacks stay valid while it is used.
++pub unsafe extern "C" fn SSLSetIOFuncs(
++    ctx: CFTypeRef,
++    read: ReadFunc,
++    write: WriteFunc,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    connection.read = read;
++    connection.write = write;
++    OK
++}
++
++/// `OSStatus SSLSetConnection(SSLContextRef, SSLConnectionRef)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `io` is the value the callbacks expect.
++pub unsafe extern "C" fn SSLSetConnection(ctx: CFTypeRef, io: *mut c_void) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    connection.io = io;
++    OK
++}
++
++/// `OSStatus SSLSetPeerDomainName(SSLContextRef, const char *, size_t)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `name` is readable for `length` bytes.
++pub unsafe extern "C" fn SSLSetPeerDomainName(
++    ctx: CFTypeRef,
++    name: *const u8,
++    length: usize,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if name.is_null() || length == 0 {
++        return PARAM;
++    }
++    // SAFETY: readable for `length`, per the caller.
++    let bytes = unsafe { std::slice::from_raw_parts(name, length) };
++    let text = String::from_utf8_lossy(bytes);
++    connection.server_name = text.trim_end_matches('\0').to_string();
++    OK
++}
++
++/// `OSStatus SSLSetProtocolVersionMin(SSLContextRef, SSLProtocol)`.
++///
++/// Rustls always negotiates TLS 1.2 or newer, so every minimum a caller can ask
++/// for that this runtime supports is already met.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLSetProtocolVersionMin(ctx: CFTypeRef, _version: i32) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    if unsafe { connection(ctx) }.is_some() {
++        OK
++    } else {
++        PARAM
++    }
++}
++
++/// `OSStatus SSLSetSessionOption(SSLContextRef, SSLSessionOption, Boolean)`.
++///
++/// The breakout and ticket options are accepted; verification is always on, so
++/// `kSSLSessionOptionBreakOnServerAuth` cannot turn it off.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLSetSessionOption(
++    ctx: CFTypeRef,
++    _option: i32,
++    _value: u8,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    if unsafe { connection(ctx) }.is_some() {
++        OK
++    } else {
++        PARAM
++    }
++}
++
++/// `OSStatus SSLHandshake(SSLContextRef)`.
++///
++/// Creates the connection on the first call, then pumps it. Returns
++/// `errSSLWouldBlock` while the transport has nothing new, which is what a
++/// caller loops on.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLHandshake(ctx: CFTypeRef) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++
++    if connection.tls.is_none() {
++        let Ok(name) = ServerName::try_from(connection.server_name.clone()) else {
++            return PEER_HANDSHAKE_FAIL;
++        };
++        match rustls::ClientConnection::new(config().clone(), name) {
++            Ok(tls) => connection.tls = Some(tls),
++            Err(_) => return INTERNAL,
++        }
++    }
++
++    connection.drain_tls();
++    let mut status = connection.flush();
++    if status != OK {
++        return status;
++    }
++
++    for _ in 0..HANDSHAKE_STEPS {
++        if connection.established() {
++            return OK;
++        }
++        let mut buffer = [0u8; IO_BUFFER];
++        let read = match connection.io_read(&mut buffer) {
++            Ok(read) => read,
++            Err(code) => return code,
++        };
++        if read == 0 {
++            return WOULD_BLOCK;
++        }
++        if let Err(code) = connection.feed(&buffer[..read]) {
++            return code;
++        }
++        connection.drain_tls();
++        status = connection.flush();
++        if status != OK {
++            return status;
++        }
++    }
++
++    if connection.established() {
++        OK
++    } else {
++        WOULD_BLOCK
++    }
++}
++
++/// Read plaintext Rustls already produced, returning how much.
++fn read_plaintext(connection: &mut Connection, buffer: &mut [u8]) -> usize {
++    let Some(tls) = connection.tls.as_mut() else {
++        return 0;
++    };
++    let mut written = 0;
++    while written < buffer.len() {
++        match tls.reader().read(&mut buffer[written..]) {
++            Ok(0) => break,
++            Ok(n) => written += n,
++            Err(_) => break,
++        }
++    }
++    written
++}
++
++/// `OSStatus SSLRead(SSLContextRef, void *, size_t, size_t *)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `data` is writable for `length` bytes;
++/// `processed` is null or writable.
++pub unsafe extern "C" fn SSLRead(
++    ctx: CFTypeRef,
++    data: *mut c_void,
++    length: usize,
++    processed: *mut usize,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if !processed.is_null() {
++        // SAFETY: writable, per the caller.
++        unsafe { processed.write(0) };
++    }
++    if data.is_null() || length == 0 {
++        return PARAM;
++    }
++    // SAFETY: writable for `length`, per the caller.
++    let buffer = unsafe { std::slice::from_raw_parts_mut(data as *mut u8, length) };
++
++    let mut written = read_plaintext(connection, buffer);
++    if written == 0 {
++        let mut wire = [0u8; IO_BUFFER];
++        let read = match connection.io_read(&mut wire) {
++            Ok(read) => read,
++            Err(code) => return code,
++        };
++        if read == 0 {
++            return WOULD_BLOCK;
++        }
++        if let Err(code) = connection.feed(&wire[..read]) {
++            return code;
++        }
++        connection.drain_tls();
++        let status = connection.flush();
++        if status != OK {
++            return status;
++        }
++        written = read_plaintext(connection, buffer);
++    }
++
++    if !processed.is_null() {
++        // SAFETY: writable, per the caller.
++        unsafe { processed.write(written) };
++    }
++    if written == 0 {
++        WOULD_BLOCK
++    } else {
++        OK
++    }
++}
++
++/// `OSStatus SSLWrite(SSLContextRef, const void *, size_t, size_t *)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `data` is readable for `length` bytes;
++/// `processed` is null or writable.
++pub unsafe extern "C" fn SSLWrite(
++    ctx: CFTypeRef,
++    data: *const c_void,
++    length: usize,
++    processed: *mut usize,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if !processed.is_null() {
++        // SAFETY: writable, per the caller.
++        unsafe { processed.write(0) };
++    }
++    let Some(tls) = connection.tls.as_mut() else {
++        return PROTOCOL;
++    };
++    if data.is_null() || length == 0 {
++        return PARAM;
++    }
++    // SAFETY: readable for `length`, per the caller.
++    let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, length) };
++
++    let mut written = 0;
++    while written < bytes.len() {
++        match tls.writer().write(&bytes[written..]) {
++            Ok(0) => break,
++            Ok(n) => written += n,
++            Err(_) => return CRYPTO,
++        }
++    }
++    connection.drain_tls();
++    let status = connection.flush();
++    if status != OK {
++        return status;
++    }
++
++    if !processed.is_null() {
++        // SAFETY: writable, per the caller.
++        unsafe { processed.write(written) };
++    }
++    if written == bytes.len() {
++        OK
++    } else {
++        WOULD_BLOCK
++    }
++}
++
++/// `OSStatus SSLClose(SSLContextRef)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLClose(ctx: CFTypeRef) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if let Some(tls) = connection.tls.as_mut() {
++        tls.send_close_notify();
++    }
++    connection.drain_tls();
++    let _ = connection.flush();
++    OK
++}
++
++/// `OSStatus SSLGetConnection(SSLContextRef, SSLConnectionRef *)`: the value
++/// given to `SSLSetConnection`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `io` is null or writable.
++pub unsafe extern "C" fn SSLGetConnection(
++    ctx: CFTypeRef,
++    io: *mut *mut c_void,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if io.is_null() {
++        return PARAM;
++    }
++    // SAFETY: writable, per the caller.
++    unsafe { io.write(connection.io) };
++    OK
++}
++
++/// `OSStatus SSLSetProtocolVersionMax(SSLContextRef, SSLProtocol)`.
++///
++/// Rustls negotiates the newest version both ends share; the ceiling a caller
++/// names is accepted as a request it already honours.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLSetProtocolVersionMax(ctx: CFTypeRef, _version: i32) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    if unsafe { connection(ctx) }.is_some() {
++        OK
++    } else {
++        PARAM
++    }
++}
++
++/// `OSStatus SSLSetEnabledCiphers(SSLContextRef, const SSLCipherSuite *,
++/// size_t)`.
++///
++/// Rustls chooses from its own suite set; a caller's list is noted and not
++/// enforced, because a suite it names may not exist in the Rustls backend.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `ciphers` is readable for `count` entries.
++pub unsafe extern "C" fn SSLSetEnabledCiphers(
++    ctx: CFTypeRef,
++    ciphers: *const u16,
++    count: usize,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if ciphers.is_null() && count > 0 {
++        return PARAM;
++    }
++    if !ciphers.is_null() {
++        // SAFETY: readable for `count`, per the caller.
++        let list = unsafe { std::slice::from_raw_parts(ciphers, count) };
++        connection.ciphers = list.to_vec();
++    }
++    OK
++}
++
++/// `OSStatus SSLGetEnabledCiphers(SSLContextRef, SSLCipherSuite *, size_t *)`.
++///
++/// Answers the list the caller set, or the one a fresh context reports.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `ciphers` is writable for `*count` entries
++/// and `count` is null or writable.
++pub unsafe extern "C" fn SSLGetEnabledCiphers(
++    ctx: CFTypeRef,
++    ciphers: *mut u16,
++    count: *mut usize,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if count.is_null() {
++        return PARAM;
++    }
++    let available = connection.ciphers.len();
++    // SAFETY: writable, per the caller.
++    let room = unsafe { count.read() };
++    if !ciphers.is_null() {
++        let write = room.min(available);
++        for (i, suite) in connection.ciphers.iter().take(write).enumerate() {
++            // SAFETY: writable for `room` entries, per the caller.
++            unsafe { ciphers.add(i).write(*suite) };
++        }
++    }
++    // SAFETY: writable, per the caller.
++    unsafe { count.write(available) };
++    OK
++}
++
++/// `OSStatus SSLGetNumberEnabledCiphers(SSLContextRef, size_t *)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `count` is null or writable.
++pub unsafe extern "C" fn SSLGetNumberEnabledCiphers(
++    ctx: CFTypeRef,
++    count: *mut usize,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if count.is_null() {
++        return PARAM;
++    }
++    // SAFETY: writable, per the caller.
++    unsafe { count.write(connection.ciphers.len()) };
++    OK
++}
++
++/// `OSStatus SSLSetCertificate(SSLContextRef, CFArrayRef)`: a client identity.
++///
++/// No client certificate is used by this runtime; the call is accepted so a
++/// handshake setup that always makes it still proceeds.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context.
++pub unsafe extern "C" fn SSLSetCertificate(ctx: CFTypeRef, _identity: CFTypeRef) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    if unsafe { connection(ctx) }.is_some() {
++        OK
++    } else {
++        PARAM
++    }
++}
++
++/// `OSStatus SSLCopyPeerTrust(SSLContextRef, SecTrustRef *)`.
++///
++/// The peer's chain, as a trust object, which is what a caller inspects with
++/// the `SecTrust` API. Null until the handshake has produced a chain.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `trust` is null or writable.
++pub unsafe extern "C" fn SSLCopyPeerTrust(ctx: CFTypeRef, trust: *mut CFTypeRef) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if trust.is_null() {
++        return PARAM;
++    }
++    let chain: Vec<Vec<u8>> = connection
++        .tls
++        .as_ref()
++        .map(|tls| tls.peer_certificates().unwrap_or_default().iter().map(|c| c.as_ref().to_vec()).collect())
++        .unwrap_or_default();
++    // SAFETY: writable, per the caller.
++    unsafe { trust.write(super::trust::new_trust(chain, String::new())) };
++    OK
++}
++
++/// `OSStatus SSLGetBufferedReadSize(SSLContextRef, size_t *)`: bytes of
++/// plaintext Rustls already holds for the caller.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `size` is null or writable.
++pub unsafe extern "C" fn SSLGetBufferedReadSize(ctx: CFTypeRef, size: *mut usize) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if size.is_null() {
++        return PARAM;
++    }
++    // SAFETY: writable, per the caller.
++    unsafe { size.write(connection.buffered_plaintext()) };
++    OK
++}
++
++/// `OSStatus SSLGetSessionState(SSLContextRef, SSLSessionState *)`.
++///
++/// # Safety
++///
++/// `ctx` is null or a live context; `state` is null or writable.
++pub unsafe extern "C" fn SSLGetSessionState(ctx: CFTypeRef, state: *mut i32) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(connection) = (unsafe { connection(ctx) }) else {
++        return PARAM;
++    };
++    if !state.is_null() {
++        let value = match connection.tls.as_ref() {
++            None => STATE_IDLE,
++            Some(tls) if tls.is_handshaking() => STATE_HANDSHAKE,
++            Some(_) => STATE_CONNECTED,
++        };
++        // SAFETY: writable, per the caller.
++        unsafe { state.write(value) };
++    }
++    OK
++}
++
++exports::exports! {
++    functions {
++        "SSLCreateContext" => SSLCreateContext,
++        "SSLSetIOFuncs" => SSLSetIOFuncs,
++        "SSLSetConnection" => SSLSetConnection,
++        "SSLGetConnection" => SSLGetConnection,
++        "SSLSetPeerDomainName" => SSLSetPeerDomainName,
++        "SSLSetProtocolVersionMin" => SSLSetProtocolVersionMin,
++        "SSLSetProtocolVersionMax" => SSLSetProtocolVersionMax,
++        "SSLSetSessionOption" => SSLSetSessionOption,
++        "SSLSetEnabledCiphers" => SSLSetEnabledCiphers,
++        "SSLGetEnabledCiphers" => SSLGetEnabledCiphers,
++        "SSLGetNumberEnabledCiphers" => SSLGetNumberEnabledCiphers,
++        "SSLSetCertificate" => SSLSetCertificate,
++        "SSLCopyPeerTrust" => SSLCopyPeerTrust,
++        "SSLGetBufferedReadSize" => SSLGetBufferedReadSize,
++        "SSLHandshake" => SSLHandshake,
++        "SSLRead" => SSLRead,
++        "SSLWrite" => SSLWrite,
++        "SSLClose" => SSLClose,
++        "SSLGetSessionState" => SSLGetSessionState,
++    }
++}
+diff --git a/crates/security/src/trust.rs b/crates/security/src/trust.rs
+index 498fb6310a58adb335ea660cccfc966ab9f66e8f..507011d9d01ab6bb5955af0ad2cb42d49eaa710d 100644
+--- a/crates/security/src/trust.rs
++++ b/crates/security/src/trust.rs
+@@ -61,9 +61,20 @@ enum Payload {
+     /// `SecPolicyCreateBasicX509`: a chain to a trusted root, no name and no
+     /// extended key usage required.
+     BasicX509,
++    /// `SecPolicyCreateSSL`: the basic check, plus the server's name.
++    Ssl {
++        server: bool,
++        hostname: String,
++    },
+     Trust {
+         chain: Vec<Vec<u8>>,
+         options: u32,
++        /// The name the leaf must be valid for, when a policy named one.
++        hostname: String,
++        /// Anchors installed by `SecTrustSetAnchorCertificates`.
++        anchors: Option<Vec<Vec<u8>>>,
++        /// Whether only `anchors` are trusted, or the system anchors too.
++        anchors_only: bool,
+     },
+ }
+ 
+@@ -343,6 +354,61 @@ pub unsafe extern "C" fn SecPolicyCreateBasicX509() -> CFTypeRef {
+     new(Payload::BasicX509)
+ }
+ 
++/// `CFStringRef` contents as a `String`, or empty for anything else.
++///
++/// # Safety
++///
++/// `object` is null or a live `CFString`.
++unsafe fn string_of(object: CFTypeRef) -> String {
++    if object.is_null() {
++        return String::new();
++    }
++    let mut buffer = [0u8; 256];
++    // SAFETY: a `CFString`, per the caller, and a buffer this function owns.
++    let okay = unsafe {
++        corefoundation::api::CFStringGetCString(
++            object,
++            buffer.as_mut_ptr() as *mut i8,
++            buffer.len() as isize,
++            0x0800_0100,
++        )
++    };
++    if okay == 0 {
++        return String::new();
++    }
++    let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
++    String::from_utf8_lossy(&buffer[..end]).to_string()
++}
++
++/// `SecPolicyRef SecPolicyCreateSSL(Boolean server, CFStringRef hostname)`.
++///
++/// A server policy checks that a trust's leaf certificate is valid for
++/// `hostname`; a client policy is the basic X.509 check.
++///
++/// # Safety
++///
++/// `hostname` is null or a live `CFString`.
++pub unsafe extern "C" fn SecPolicyCreateSSL(server: u8, hostname: CFTypeRef) -> CFTypeRef {
++    // SAFETY: the caller's guarantee.
++    let name = unsafe { string_of(hostname) };
++    new(Payload::Ssl {
++        server: server != 0,
++        hostname: name,
++    })
++}
++
++/// `SecPolicyRef SecPolicyCreateRevocation(CFOptionFlags)`.
++///
++/// Revocation checking is not performed on this host, which Apple also answers
++/// with a working policy object when the caller's flags select nothing to do.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SecPolicyCreateRevocation(_flags: u32) -> CFTypeRef {
++    new(Payload::BasicX509)
++}
++
+ /// `OSStatus SecTrustCreateWithCertificates(CFTypeRef certificates, CFTypeRef
+ /// policies, SecTrustRef *trust)`.
+ ///
+@@ -362,6 +428,7 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
+         return PARAM;
+     }
+     let mut chain = Vec::new();
++    let mut hostname = String::new();
+     // SAFETY: the caller's guarantee.
+     for certificate in unsafe { one_or_many(certificates) } {
+         // SAFETY: an element of a live array, or the object itself.
+@@ -373,18 +440,34 @@ pub unsafe extern "C" fn SecTrustCreateWithCertificates(
+     // SAFETY: the caller's guarantee.
+     for policy in unsafe { one_or_many(policies) } {
+         // SAFETY: as above.
+-        if !matches!(unsafe { payload(policy) }, Some(Payload::BasicX509)) {
+-            eprintln!(
+-                "rosemary: security: SecTrustCreateWithCertificates: only the basic X.509 policy is supported"
+-            );
+-            return PARAM;
++        match unsafe { payload(policy) } {
++            Some(Payload::BasicX509) => {}
++            Some(Payload::Ssl { server, hostname: name }) => {
++                if *server && !name.is_empty() {
++                    hostname = name.clone();
++                }
++            }
++            _ => {
++                eprintln!(
++                    "rosemary: security: SecTrustCreateWithCertificates: only the basic X.509 and SSL policies are supported"
++                );
++                return PARAM;
++            }
+         }
+     }
+     if chain.is_empty() {
+         return PARAM;
+     }
+     // SAFETY: writable, checked above.
+-    unsafe { trust.write(new(Payload::Trust { chain, options: 0 })) };
++    unsafe {
++        trust.write(new(Payload::Trust {
++            chain,
++            options: 0,
++            hostname,
++            anchors: None,
++            anchors_only: false,
++        }))
++    };
+     SUCCESS
+ }
+ 
+@@ -414,12 +497,19 @@ impl webpki::ExtendedKeyUsageValidator for AnyUsage {
+     }
+ }
+ 
+-/// Evaluate `chain` (leaf first) against the built-in roots under `options`.
++/// Evaluate `chain` (leaf first) under `options`.
+ ///
+-/// FIXME (ACCURACY): the anchors are Mozilla's root program (`webpki-roots`),
+-/// not the keychain's. The two sets largely agree for public servers; a root
+-/// only Apple ships is untrusted here.
+-fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
++/// The trust anchors are the host's CA bundle, the same set
++/// `SecTrustCopyAnchorCertificates` reports. A caller that installed its own
++/// anchors with `SecTrustSetAnchorCertificates` gets those instead, or in
++/// addition when `SecTrustSetAnchorCertificatesOnly(false)` was used.
++fn evaluate(
++    chain: &[Vec<u8>],
++    options: u32,
++    hostname: &str,
++    anchors: Option<&[Vec<u8>]>,
++    anchors_only: bool,
++) -> u32 {
+     let Some((leaf, rest)) = chain.split_first() else {
+         return result::FATAL;
+     };
+@@ -431,6 +521,29 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
+         .iter()
+         .map(|der| CertificateDer::from(der.as_slice()))
+         .collect();
++
++    let mut anchor_der: Vec<Vec<u8>> = Vec::new();
++    match anchors {
++        Some(custom) => {
++            anchor_der.extend(custom.iter().cloned());
++            if !anchors_only {
++                anchor_der.extend(host_anchors().iter().cloned());
++            }
++        }
++        None => anchor_der.extend(host_anchors().iter().cloned()),
++    }
++    let anchor_certs: Vec<CertificateDer<'_>> = anchor_der
++        .iter()
++        .map(|der| CertificateDer::from(der.as_slice()))
++        .collect();
++    let trust_anchors: Vec<rustls_pki_types::TrustAnchor<'_>> = anchor_certs
++        .iter()
++        .filter_map(|cert| webpki::anchor_from_trusted_cert(cert).ok())
++        .collect();
++    if trust_anchors.is_empty() {
++        return result::FATAL;
++    }
++
+     let mut time = UnixTime::now();
+     // An allowed expiry is honoured by asking again at the moment the expired
+     // certificate was last valid - a few times, since each step back can land
+@@ -438,7 +551,7 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
+     for _ in 0..4 {
+         let verified = end_entity.verify_for_usage(
+             webpki::ALL_VERIFICATION_ALGS,
+-            webpki_roots::TLS_SERVER_ROOTS,
++            &trust_anchors,
+             &intermediates,
+             time,
+             AnyUsage,
+@@ -446,7 +559,17 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
+             None,
+         );
+         match verified {
+-            Ok(_) => return result::UNSPECIFIED,
++            Ok(_) => {
++                if !hostname.is_empty() {
++                    let Ok(name) = rustls_pki_types::ServerName::try_from(hostname) else {
++                        return result::RECOVERABLE;
++                    };
++                    if end_entity.verify_is_valid_for_subject_name(&name).is_err() {
++                        return result::RECOVERABLE;
++                    }
++                }
++                return result::UNSPECIFIED;
++            }
+             Err(webpki::Error::CertExpired { not_after, .. })
+                 if options & (ALLOW_EXPIRED | ALLOW_EXPIRED_ROOT) != 0 =>
+             {
+@@ -458,6 +581,267 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
+     result::RECOVERABLE
+ }
+ 
++/// `SecTrustRef` for a chain, for callers outside this module.
++pub fn new_trust(chain: Vec<Vec<u8>>, hostname: String) -> CFTypeRef {
++    new(Payload::Trust {
++        chain,
++        options: 0,
++        hostname,
++        anchors: None,
++        anchors_only: false,
++    })
++}
++
++/// `CFStringRef SecCopyErrorMessageString(OSStatus, void *)`.
++///
++/// A human-readable line for a `Sec`/SSL status code, which callers put in a
++/// log or an alert.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SecCopyErrorMessageString(status: i32, _reserved: CFTypeRef) -> CFTypeRef {
++    let text = match status {
++        0 => "Success",
++        -50 => "The parameters passed to a function are invalid",
++        -9802 => "The underlying cryptographic operation failed",
++        -9803 => "Processing has not completed; retry",
++        -9805 => "The connection closed without a clean shutdown",
++        -9807 => "The peer reported a protocol error",
++        -9812 => "The peer reported a handshake failure",
++        -9814 => "The peer's certificate is unknown",
++        -9817 => "An internal error occurred",
++        _ => "Unknown Security error",
++    };
++    corefoundation::string::immortal(text)
++}
++
++/// `OSStatus SecTrustSetPolicies(SecTrustRef, CFTypeRef)`.
++///
++/// Replaces the policies used for evaluation. This runtime understands the
++/// basic X.509 and SSL policies; the SSL policy's hostname becomes the name the
++/// leaf must match.
++///
++/// # Safety
++///
++/// `trust` is null or a live object; `policies` is a live policy or array.
++pub unsafe extern "C" fn SecTrustSetPolicies(trust: CFTypeRef, policies: CFTypeRef) -> OSStatus {
++    if policies.is_null() {
++        return PARAM;
++    }
++    // SAFETY: the caller's guarantee.
++    let Some(Payload::Trust { hostname: current, .. }) = (unsafe { payload(trust) }) else {
++        return PARAM;
++    };
++    let mut hostname = String::new();
++    // SAFETY: the caller's guarantee.
++    for policy in unsafe { one_or_many(policies) } {
++        // SAFETY: an element of a live array, or the object itself.
++        match unsafe { payload(policy) } {
++            Some(Payload::BasicX509) => {}
++            Some(Payload::Ssl { server, hostname: name }) => {
++                if *server && !name.is_empty() {
++                    hostname = name.clone();
++                }
++            }
++            _ => return PARAM,
++        }
++    }
++    *current = hostname;
++    SUCCESS
++}
++
++/// `OSStatus SecTrustSetAnchorCertificatesOnly(SecTrustRef, Boolean)`.
++///
++/// # Safety
++///
++/// `trust` is null or a live object.
++pub unsafe extern "C" fn SecTrustSetAnchorCertificatesOnly(
++    trust: CFTypeRef,
++    only: u8,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    match unsafe { payload(trust) } {
++        Some(Payload::Trust { anchors_only, .. }) => {
++            *anchors_only = only != 0;
++            SUCCESS
++        }
++        _ => PARAM,
++    }
++}
++
++/// `Boolean SecTrustEvaluateWithError(SecTrustRef, CFErrorRef *)`.
++///
++/// `true` only when the chain evaluates as trusted under its policy, which
++/// includes the server-name check. Nothing is written to `error`; a caller that
++/// wants details has the older `SecTrustEvaluate`.
++///
++/// # Safety
++///
++/// `trust` is null or a live object.
++pub unsafe extern "C" fn SecTrustEvaluateWithError(
++    trust: CFTypeRef,
++    error: *mut CFTypeRef,
++) -> u8 {
++    if !error.is_null() {
++        // SAFETY: writable, per the caller.
++        unsafe { error.write(std::ptr::null()) };
++    }
++    // SAFETY: the caller's guarantee.
++    let Some(Payload::Trust {
++        chain,
++        options,
++        hostname,
++        anchors,
++        anchors_only,
++    }) = (unsafe { payload(trust) })
++    else {
++        return 0;
++    };
++    if evaluate(
++        chain,
++        *options,
++        hostname,
++        anchors.as_deref(),
++        *anchors_only,
++    ) == result::UNSPECIFIED
++    {
++        1
++    } else {
++        0
++    }
++}
++
++/// `OSStatus SecTrustSetOCSPResponse(SecTrustRef, CFTypeRef)`.
++///
++/// Revocation is not consulted, so the response is accepted and ignored rather
++/// than failing the caller's setup.
++///
++/// # Safety
++///
++/// `trust` is null or a live object.
++pub unsafe extern "C" fn SecTrustSetOCSPResponse(trust: CFTypeRef, _response: CFTypeRef) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    match unsafe { payload(trust) } {
++        Some(Payload::Trust { .. }) => SUCCESS,
++        _ => PARAM,
++    }
++}
++
++/// `OSStatus SecTrustSetNetworkFetchAllowed(SecTrustRef, Boolean)`.
++///
++/// # Safety
++///
++/// `trust` is null or a live object.
++pub unsafe extern "C" fn SecTrustSetNetworkFetchAllowed(trust: CFTypeRef, _allowed: u8) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    match unsafe { payload(trust) } {
++        Some(Payload::Trust { .. }) => SUCCESS,
++        _ => PARAM,
++    }
++}
++
++/// `OSStatus SecTrustSetAnchorCertificates(SecTrustRef, CFArrayRef)`.
++///
++/// Installs caller-supplied anchors. They are used in addition to the host's
++/// roots by default, matching macOS; `SecTrustSetAnchorCertificatesOnly(true)`
++/// makes them the only accepted roots. Passing null resets to the host's roots.
++///
++/// # Safety
++///
++/// `trust` is null or a live object; `anchors` is null or an array of
++/// certificate objects.
++pub unsafe extern "C" fn SecTrustSetAnchorCertificates(
++    trust: CFTypeRef,
++    anchors: CFTypeRef,
++) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    let Some(Payload::Trust { anchors: stored, .. }) = (unsafe { payload(trust) }) else {
++        return PARAM;
++    };
++    if anchors.is_null() {
++        *stored = None;
++        return SUCCESS;
++    }
++    let mut certificates = Vec::new();
++    // SAFETY: the caller's guarantee.
++    for anchor in unsafe { one_or_many(anchors) } {
++        // SAFETY: an element of a live array, or the object itself.
++        match unsafe { payload(anchor) } {
++            Some(Payload::Certificate(der)) => certificates.push(der.clone()),
++            _ => return PARAM,
++        }
++    }
++    *stored = Some(certificates);
++    SUCCESS
++}
++
++/// `OSStatus SecTrustGetTrustResult(SecTrustRef, SecTrustResultType *)`.
++///
++/// # Safety
++///
++/// `trust` is null or a live object; `out` is null or writable.
++pub unsafe extern "C" fn SecTrustGetTrustResult(trust: CFTypeRef, out: *mut u32) -> OSStatus {
++    // SAFETY: the caller's guarantee.
++    unsafe { SecTrustEvaluate(trust, out) }
++}
++
++/// `int SecTrustGetCertificateCount(SecTrustRef)`.
++///
++/// # Safety
++///
++/// `trust` is null or a live object.
++pub unsafe extern "C" fn SecTrustGetCertificateCount(trust: CFTypeRef) -> i64 {
++    // SAFETY: the caller's guarantee.
++    match unsafe { payload(trust) } {
++        Some(Payload::Trust { chain, .. }) => chain.len() as i64,
++        _ => 0,
++    }
++}
++
++/// `CFArrayRef SecTrustCopyCertificateChain(SecTrustRef)`.
++///
++/// # Safety
++///
++/// `trust` is null or a live object.
++pub unsafe extern "C" fn SecTrustCopyCertificateChain(trust: CFTypeRef) -> CFTypeRef {
++    // SAFETY: the caller's guarantee.
++    let Some(Payload::Trust { chain, .. }) = (unsafe { payload(trust) }) else {
++        return std::ptr::null();
++    };
++    let certificates: Vec<CFTypeRef> = chain
++        .iter()
++        .map(|der| new(Payload::Certificate(der.clone())))
++        .filter(|certificate| !certificate.is_null())
++        .collect();
++    let array = corefoundation::collections::new_array(
++        &certificates,
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    );
++    for certificate in certificates {
++        // SAFETY: the array took its own reference.
++        unsafe { corefoundation::api::CFRelease(certificate) };
++    }
++    array
++}
++
++/// `SecCertificateRef SecTrustGetCertificateAtIndex(SecTrustRef, CFIndex)`.
++///
++/// # Safety
++///
++/// `trust` is null or a live object.
++pub unsafe extern "C" fn SecTrustGetCertificateAtIndex(trust: CFTypeRef, index: i64) -> CFTypeRef {
++    // SAFETY: the caller's guarantee.
++    let Some(Payload::Trust { chain, .. }) = (unsafe { payload(trust) }) else {
++        return std::ptr::null();
++    };
++    match usize::try_from(index).ok().and_then(|i| chain.get(i)) {
++        Some(der) => new(Payload::Certificate(der.clone())),
++        None => std::ptr::null(),
++    }
++}
++
+ /// `OSStatus SecTrustEvaluate(SecTrustRef, SecTrustResultType *)`.
+ ///
+ /// # Safety
+@@ -465,10 +849,23 @@ fn evaluate(chain: &[Vec<u8>], options: u32) -> u32 {
+ /// `trust` is null or a live object, and `out` is null or writable.
+ pub unsafe extern "C" fn SecTrustEvaluate(trust: CFTypeRef, out: *mut u32) -> OSStatus {
+     // SAFETY: the caller's guarantee.
+-    let Some(Payload::Trust { chain, options }) = (unsafe { payload(trust) }) else {
++    let Some(Payload::Trust {
++        chain,
++        options,
++        hostname,
++        anchors,
++        anchors_only,
++    }) = (unsafe { payload(trust) })
++    else {
+         return PARAM;
+     };
+-    let verdict = evaluate(chain, *options);
++    let verdict = evaluate(
++        chain,
++        *options,
++        hostname,
++        anchors.as_deref(),
++        *anchors_only,
++    );
+     if !out.is_null() {
+         // SAFETY: writable, per the caller.
+         unsafe { out.write(verdict) };
+@@ -501,6 +898,8 @@ exports::exports! {
+     functions {
+         "SecCertificateCreateWithData" => SecCertificateCreateWithData,
+         "SecPolicyCreateBasicX509" => SecPolicyCreateBasicX509,
++        "SecPolicyCreateSSL" => SecPolicyCreateSSL,
++        "SecPolicyCreateRevocation" => SecPolicyCreateRevocation,
+         "SecTrustCreateWithCertificates" => SecTrustCreateWithCertificates,
+         "SecTrustSetOptions" => SecTrustSetOptions,
+         "SecTrustEvaluate" => SecTrustEvaluate,
+@@ -509,6 +908,17 @@ exports::exports! {
+         "SecTrustSettingsCopyCertificates" => SecTrustSettingsCopyCertificates,
+         "SecTrustSettingsCopyTrustSettings" => SecTrustSettingsCopyTrustSettings,
+         "SecPolicyCopyProperties" => SecPolicyCopyProperties,
++        "SecCopyErrorMessageString" => SecCopyErrorMessageString,
++        "SecTrustSetPolicies" => SecTrustSetPolicies,
++        "SecTrustSetAnchorCertificatesOnly" => SecTrustSetAnchorCertificatesOnly,
++        "SecTrustEvaluateWithError" => SecTrustEvaluateWithError,
++        "SecTrustSetOCSPResponse" => SecTrustSetOCSPResponse,
++        "SecTrustSetNetworkFetchAllowed" => SecTrustSetNetworkFetchAllowed,
++        "SecTrustSetAnchorCertificates" => SecTrustSetAnchorCertificates,
++        "SecTrustGetTrustResult" => SecTrustGetTrustResult,
++        "SecTrustGetCertificateCount" => SecTrustGetCertificateCount,
++        "SecTrustCopyCertificateChain" => SecTrustCopyCertificateChain,
++        "SecTrustGetCertificateAtIndex" => SecTrustGetCertificateAtIndex,
+         "SecCertificateCopyData" => SecCertificateCopyData,
+         "SecCertificateGetData" => SecCertificateGetData,
+     }
+@@ -541,6 +951,25 @@ mod tests {
+         assert_eq!(host_anchors()[0].len(), length);
+     }
+ 
++    /// The host CA bundle is not just bytes: each certificate is a usable
++    /// webpki anchor. If this fails, evaluation has no roots even though the
++    /// file exists.
++    #[test]
++    fn host_anchors_parse_as_webpki_anchors() {
++        let certs: Vec<CertificateDer<'_>> = host_anchors()
++            .iter()
++            .map(|der| CertificateDer::from(der.as_slice()))
++            .collect();
++        let parsed = certs
++            .iter()
++            .filter_map(|cert| webpki::anchor_from_trusted_cert(cert).ok())
++            .count();
++        if host_anchors().is_empty() {
++            return;
++        }
++        assert!(parsed > 0, "no host anchor parsed as a webpki anchor");
++    }
++
+     /// A certificate that chains to nothing: well formed, so it is accepted as a
+     /// certificate, but evaluation must not call it trusted.
+     #[test]

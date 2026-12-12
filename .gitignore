@@ -1,0 +1,19 @@
+# Nix build output (result symlink or directory)
+/result
+result/
+
+# Installer scratch/logs
+/.tmp.*
+*.log
+
+# Go build output (pre-rewrite)
+/build/
+/dist/
+/briar
+
+# Rust build output
+/target/
+
+# Nix build output used by docs/CI
+/result-briar
+/result-runt

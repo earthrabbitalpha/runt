@@ -1,0 +1,370 @@
+diff --git a/crates/webkit/src/configuration.rs b/crates/webkit/src/configuration.rs
+index 45101685f651b292490e2b993323bf7e11b9a300..65f2d694ee612ab1b725c81065d2fbaf471b9142 100644
+--- a/crates/webkit/src/configuration.rs
++++ b/crates/webkit/src/configuration.rs
+@@ -403,6 +403,17 @@ unsafe extern "C" fn media_types_requiring_user_action(receiver: Id, _sel: Sel)
+     unsafe { configuration(receiver) }.map_or(0, |c| c.media_types_requiring_user_action)
+ }
+ 
++/// The custom schemes whose handlers this configuration carries.
++///
++/// # Safety
++///
++/// `object` must be null or an object this runtime allocated.
++pub unsafe fn scheme_names(object: Id) -> Vec<String> {
++    unsafe { configuration(object) }
++        .map(|c| c.url_scheme_handlers.iter().map(|(name, _)| name.clone()).collect())
++        .unwrap_or_default()
++}
++
+ /// The configuration's content controller, for a view being made with it.
+ ///
+ /// # Safety
+diff --git a/crates/webkit/src/gtk.rs b/crates/webkit/src/gtk.rs
+index f2c7422294fdbf48b0aeb442b306e3c37ec40dd8..297263d8bd483c5892ab1b3f3a439b9084bf329a 100644
+--- a/crates/webkit/src/gtk.rs
++++ b/crates/webkit/src/gtk.rs
+@@ -6,6 +6,9 @@ pub type Ptr = *mut c_void;
+ /// `GAsyncReadyCallback`.
+ pub type AsyncReady = unsafe extern "C" fn(source: Ptr, result: Ptr, data: Ptr);
+ 
++/// `WebKitURISchemeRequestCallback`.
++pub type UriSchemeRequestCallback = unsafe extern "C" fn(request: Ptr, data: Ptr);
++
+ #[repr(C)]
+ pub struct GError {
+     pub domain: u32,
+@@ -110,6 +113,14 @@ api! {
+     wl_proxy_get_id: fn(Ptr) -> u32;
+ 
+     webkit_web_view_get_type: fn() -> usize;
++    webkit_web_view_get_context: fn(Ptr) -> Ptr;
++    webkit_web_context_register_uri_scheme: fn(Ptr, *const c_char, Option<UriSchemeRequestCallback>, Ptr, Option<unsafe extern "C" fn(Ptr)>);
++    webkit_uri_scheme_request_get_uri: fn(Ptr) -> *const c_char;
++    webkit_uri_scheme_request_get_web_view: fn(Ptr) -> Ptr;
++    webkit_uri_scheme_request_finish: fn(Ptr, Ptr, i64, *const c_char);
++    g_bytes_new: fn(*const c_void, usize) -> Ptr;
++    g_bytes_unref: fn(Ptr);
++    g_memory_input_stream_new_from_bytes: fn(Ptr) -> Ptr;
+     webkit_network_session_new: fn(*const c_char, *const c_char) -> Ptr;
+     webkit_network_session_get_cookie_manager: fn(Ptr) -> Ptr;
+     webkit_user_content_manager_new: fn() -> Ptr;
+diff --git a/crates/webkit/src/web_view.rs b/crates/webkit/src/web_view.rs
+index 6583928459d9a7ad728f10923437fb1efbdb3c56..fb908c7c63b7109c1482e5445e08cd2aa35b5a6c 100644
+--- a/crates/webkit/src/web_view.rs
++++ b/crates/webkit/src/web_view.rs
+@@ -951,6 +951,9 @@ unsafe fn make_gtk_view(engine: &Engine, configuration: Id, id: usize) -> Ptr {
+     }
+     // SAFETY: the new widget is floating until something sinks it; this owns it.
+     unsafe { (api.g_object_ref_sink)(gtk) };
++    // Make the guest's custom schemes live in WebKitGTK as well, so a
++    // `tauri://` document's relative assets reach its handler.
++    register_gtk_schemes(engine, gtk, configuration);
+     // A custom agent set before the widget existed is the one to send.
+     let custom = with_view(id, |v| v.custom_user_agent.clone()).flatten();
+     let agent = custom.unwrap_or_else(|| unsafe { user_agent(configuration) });
+@@ -1538,6 +1541,23 @@ unsafe extern "C" fn load_request(receiver: Id, _sel: Sel, request: Id) -> Id {
+     else {
+         return std::ptr::null_mut();
+     };
++    // A scheme that is live in WebKitGTK handles the whole document, including
++    // its relative subresources, through the guest's own handler.
++    if let Some((scheme, _)) = url.split_once("://")
++        && gtk_scheme_registered(scheme)
++    {
++        let Some((engine, gtk)) = gtk_of(receiver) else {
++            return std::ptr::null_mut();
++        };
++        if engine::tracing() {
++            eprintln!("rosemary: webkit: loading {url} through WebKitGTK");
++        }
++        let navigation = start_navigation(receiver);
++        let url = gtk::c_string(&url);
++        // SAFETY: the view's widget and a string it copies.
++        unsafe { (engine.api.webkit_web_view_load_uri)(gtk, url.as_ptr()) };
++        return navigation;
++    }
+     // SAFETY: the view's widget and a scheme handler, when one was registered.
+     if unsafe { serve_custom_scheme(receiver, &url) } {
+         return new_navigation();
+@@ -1623,43 +1643,20 @@ unsafe fn serve_custom_scheme(receiver: Id, url: &str) -> bool {
+     let Some((engine, gtk)) = gtk_of(receiver) else {
+         return false;
+     };
+-    let Some((_, _, configuration)) = parts_of(receiver) else {
+-        return false;
+-    };
+-    // SAFETY: a live configuration; null when no handler claimed `scheme`.
+-    let handler = unsafe {
+-        send!(
+-            configuration,
+-            "urlSchemeHandlerForURLScheme:",
+-            foundation::string::from_str(scheme) => Id; Id
+-        )
+-    };
+-    if handler.is_null() {
++    let Some((body, _mime)) = scheme_answer(receiver, url) else {
+         return false;
+-    }
+-
+-    let task = scheme_task(url);
+-    // SAFETY: a handler object the guest registered answers the protocol.
+-    unsafe {
+-        send!(handler, "webView:startURLSchemeTask:",
+-            receiver => Id, task => Id; ())
+     };
+-    match scheme_task_body(task) {
+-        Some(body) => {
+-            if engine::tracing() {
+-                let head = &body[..body.len().min(64)];
+-                eprintln!(
+-                    "rosemary: webkit: scheme {scheme} answered {} bytes, head {head:?}",
+-                    body.len()
+-                );
+-            }
+-            let html = gtk::c_string(&body);
+-            let base = gtk::c_string(&servable_base(url));
+-            // SAFETY: the view's widget and two strings it copies.
+-            unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
+-        }
+-        None => engine::warn_once(&format!("no response from the handler for {scheme}://")),
++    if engine::tracing() {
++        let head = &body[..body.len().min(64)];
++        eprintln!(
++            "rosemary: webkit: scheme {scheme} answered {} bytes, head {head:?}",
++            body.len()
++        );
+     }
++    let html = gtk::c_string(&String::from_utf8_lossy(&body));
++    let base = gtk::c_string(&servable_base(url));
++    // SAFETY: the view's widget and two strings it copies.
++    unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
+     true
+ }
+ 
+@@ -1729,14 +1726,45 @@ fn scheme_task(url: &str) -> Id {
+     task
+ }
+ 
+-/// The body a handler answered `task` with.
+-fn scheme_task_body(task: Id) -> Option<String> {
+-    SCHEME_TASKS
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .iter()
+-        .find(|(key, _)| *key == task as usize)
+-        .map(|(_, answer)| String::from_utf8_lossy(answer.kept).into_owned())
++/// Ask the guest's scheme handler for `url` and take its answer.
++///
++/// Returns `None` when no handler is registered for the scheme. The task
++/// record is removed here: the handlers wry installs answer synchronously
++/// inside `startURLSchemeTask:`, which is what lets the GTK request be
++/// finished before the callback returns.
++fn scheme_answer(receiver: Id, url: &str) -> Option<(Vec<u8>, Option<String>)> {
++    let (scheme, _) = url.split_once("://")?;
++    let (_, _, configuration) = parts_of(receiver)?;
++    // SAFETY: a live configuration; null when no handler claimed `scheme`.
++    let handler = unsafe {
++        send!(
++            configuration,
++            "urlSchemeHandlerForURLScheme:",
++            foundation::string::from_str(scheme) => Id; Id
++        )
++    };
++    if handler.is_null() {
++        return None;
++    }
++
++    let task = scheme_task(url);
++    // SAFETY: a handler object the guest registered answers the protocol.
++    unsafe {
++        send!(handler, "webView:startURLSchemeTask:",
++            receiver => Id, task => Id; ())
++    }
++    let answer = {
++        let mut tasks = SCHEME_TASKS.lock().unwrap_or_else(|e| e.into_inner());
++        tasks
++            .iter()
++            .position(|(key, _)| *key == task as usize)
++            .map(|at| tasks.remove(at).1)
++    };
++    // `scheme_task` made a +1 object; the handler has retained it if it needs
++    // it past `startURLSchemeTask:`.
++    objc::arc::release(task);
++    let answer = answer?;
++    Some((answer.kept.to_vec(), answer.mime))
+ }
+ 
+ /// Record what a handler answered, for the objects it answers on.
+@@ -1758,7 +1786,10 @@ pub(crate) fn note_scheme_answer(
+             // served copy is taken a moment later, into an allocation the
+             // teardown has not been seen to reuse; `body` is kept as well, for
+             // anything that asks the record's raw length.
+-            answer.body = Some(bytes);
++            match &mut answer.body {
++                Some(existing) => existing.extend_from_slice(&bytes),
++                None => answer.body = Some(bytes),
++            }
+             answer.kept = Box::leak(answer.body.clone().unwrap().into_boxed_slice());
+         }
+     }
+@@ -1766,13 +1797,13 @@ pub(crate) fn note_scheme_answer(
+ 
+ /// `OSStatus`-style helpers for the task: `-didReceiveResponse:`,
+ /// `-didReceiveData:` and `-didFinish`.
+-unsafe extern "C" fn task_did_receive_response(_receiver: Id, _sel: Sel, response: Id) {
++unsafe extern "C" fn task_did_receive_response(receiver: Id, _sel: Sel, response: Id) {
+     let status = unsafe { send!(response, "statusCode"; i64) };
+-    let mime = unsafe {
+-        send!(objc::class::ptr(objc::class::lookup(c"NSString").expect("Foundation")) as Id, "stringWithUTF8String:", c"Content-Type".as_ptr() => *const c_char; Id)
+-    };
+-    let _ = mime;
+-    note_scheme_answer(_receiver, Some(status), None, None);
++    let key = foundation::string::from_str("Content-Type");
++    // SAFETY: an `NSHTTPURLResponse`, and a header name.
++    let value = unsafe { send!(response, "valueForHTTPHeaderField:", key => Id; Id) };
++    let mime = (!value.is_null()).then(|| engine::text_of(value));
++    note_scheme_answer(receiver, Some(status), mime, None);
+ }
+ 
+ unsafe extern "C" fn task_did_receive_data(receiver: Id, _sel: Sel, data: Id) {
+@@ -1803,6 +1834,126 @@ unsafe extern "C" fn task_request(receiver: Id, _sel: Sel) -> Id {
+         .map_or(std::ptr::null_mut(), |(_, answer)| answer.request as Id)
+ }
+ 
++/// Schemes registered with WebKitGTK, so subresources (`tauri://.../app.css`)
++/// reach the guest's handler too. A plain `load_html` base only covers a
++/// frontend whose assets are extracted under `_up_`; embedded Tauri bundles
++/// need the scheme itself to be live in WebKitGTK.
++static GTK_SCHEMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
++
++fn gtk_scheme_registered(scheme: &str) -> bool {
++    GTK_SCHEMES
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .any(|name| name == scheme)
++}
++
++/// The guest web view object whose GTK widget is `gtk`.
++fn object_of_gtk(gtk: Ptr) -> Option<Id> {
++    VIEWS.with(|views| {
++        views
++            .borrow()
++            .iter()
++            .find(|view| view.gtk as Ptr == gtk)
++            .map(|view| view.object as Id)
++    })
++}
++
++/// A content type for a response that came without one, by file extension.
++fn content_type_for(url: &str) -> &'static str {
++    let path = url.split(['?', '#']).next().unwrap_or(url);
++    let extension = path.rsplit('.').next().unwrap_or_default();
++    match extension.to_ascii_lowercase().as_str() {
++        "css" => "text/css",
++        "js" | "mjs" => "text/javascript",
++        "html" | "htm" => "text/html",
++        "json" => "application/json",
++        "svg" => "image/svg+xml",
++        "png" => "image/png",
++        "jpg" | "jpeg" => "image/jpeg",
++        "gif" => "image/gif",
++        "webp" => "image/webp",
++        "ico" => "image/x-icon",
++        "woff" => "font/woff",
++        "woff2" => "font/woff2",
++        "ttf" => "font/ttf",
++        "otf" => "font/otf",
++        "wasm" => "application/wasm",
++        "map" => "application/json",
++        _ => "application/octet-stream",
++    }
++}
++
++/// Hand a GTK custom-scheme request to the guest's `WKURLSchemeHandler` and
++/// answer with what it returned.
++unsafe extern "C" fn gtk_scheme_request(request: Ptr, _data: Ptr) {
++    let Some(engine) = engine::get() else {
++        return;
++    };
++    let api = engine.api;
++    // SAFETY: the request the WebKit context handed us.
++    let view = unsafe { (api.webkit_uri_scheme_request_get_web_view)(request) };
++    let url = unsafe { gtk::text((api.webkit_uri_scheme_request_get_uri)(request)) };
++    let answer = object_of_gtk(view).and_then(|object| scheme_answer(object, &url));
++    let (body, mime) = answer.unwrap_or_default();
++    let content_type = gtk::c_string(mime.as_deref().unwrap_or_else(|| content_type_for(&url)));
++    // SAFETY: a copy of the body (GBytes owns its own), a stream over it, and
++    // the request those belong to. The stream is ours to release afterwards.
++    unsafe {
++        let bytes = (api.g_bytes_new)(body.as_ptr().cast(), body.len());
++        let stream = (api.g_memory_input_stream_new_from_bytes)(bytes);
++        (api.g_bytes_unref)(bytes);
++        (api.webkit_uri_scheme_request_finish)(
++            request,
++            stream,
++            body.len() as i64,
++            content_type.as_ptr(),
++        );
++        (api.g_object_unref)(stream);
++    }
++    if engine::tracing() {
++        eprintln!(
++            "rosemary: webkit: gtk scheme answered {} bytes as {content_type:?}",
++            body.len()
++        );
++    }
++}
++
++/// Register every scheme a configuration's guest handlers cover with the
++/// WebKitGTK context its view uses. Safe to call again for another view.
++fn register_gtk_schemes(engine: &Engine, gtk: Ptr, configuration: Id) {
++    let api = engine.api;
++    // SAFETY: a live view and its configuration.
++    let schemes = unsafe { configuration::scheme_names(configuration) };
++    if schemes.is_empty() {
++        return;
++    }
++    // SAFETY: the context this view belongs to.
++    let context = unsafe { (api.webkit_web_view_get_context)(gtk) };
++    if context.is_null() {
++        return;
++    }
++    let mut registered = GTK_SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
++    for scheme in schemes {
++        if registered.iter().any(|name| name == &scheme) {
++            continue;
++        }
++        let name = gtk::c_string(&scheme);
++        // SAFETY: a live context, a NUL-terminated scheme it copies, and a
++        // callback with the prototype WebKitURISchemeRequestCallback names.
++        unsafe {
++            (api.webkit_web_context_register_uri_scheme)(
++                context,
++                name.as_ptr(),
++                Some(gtk_scheme_request),
++                std::ptr::null_mut(),
++                None,
++            )
++        };
++        registered.push(scheme);
++    }
++}
++
+ /// Install the task's methods.
+ pub(crate) fn install_scheme_task() {
+     let class = scheme_task_class();
+@@ -2383,7 +2534,11 @@ unsafe extern "C" fn load_html_string(receiver: Id, _sel: Sel, html: Id, base: I
+     // SAFETY: null or an `NSString`.
+     let html_text = engine::text_of(html);
+     let html = gtk::c_string(&html_text);
+-    let base = gtk::c_string(&servable_base(&base));
++    let base = match base.split_once("://") {
++        Some((scheme, _)) if gtk_scheme_registered(scheme) => base,
++        _ => servable_base(&base),
++    };
++    let base = gtk::c_string(&base);
+     // SAFETY: the view's widget and two strings it copies.
+     unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
+     new_navigation()

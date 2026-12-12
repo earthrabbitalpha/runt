@@ -1,0 +1,193 @@
+diff --git a/crates/corefoundation/src/api.rs b/crates/corefoundation/src/api.rs
+index d80523492de8bb74090d70ed4e6091f06e866e62..2d4de6042a17e0240e4e3178f541b747dce041bc 100644
+--- a/crates/corefoundation/src/api.rs
++++ b/crates/corefoundation/src/api.rs
+@@ -1720,6 +1720,33 @@ pub unsafe extern "C" fn CFArrayGetCount(array: CFTypeRef) -> CFIndex {
+     unsafe { collections::array(array) }.map_or(0, |a| a.values.len() as CFIndex)
+ }
+ 
++/// `void CFArrayGetValues(CFArrayRef, CFRange, const void **)`.
++///
++/// The range is a start and a length; both are clamped to the array, and only
++/// the values inside it are written.
++///
++/// # Safety
++///
++/// `values` is writable for as many entries as the clamped range holds.
++pub unsafe extern "C" fn CFArrayGetValues(array: CFTypeRef, range: CFRange, values: *mut CFTypeRef) {
++    if values.is_null() {
++        return;
++    }
++    let Some(a) = (unsafe { collections::array(array) }) else {
++        return;
++    };
++    let start = range.location.max(0) as usize;
++    let length = range.length.max(0) as usize;
++    if start >= a.values.len() {
++        return;
++    }
++    let end = (start + length).min(a.values.len());
++    for (i, value) in a.values[start..end].iter().enumerate() {
++        // SAFETY: writable for the clamped range, per the caller.
++        unsafe { values.add(i).write(*value) };
++    }
++}
++
+ pub unsafe extern "C" fn CFArrayGetValueAtIndex(array: CFTypeRef, index: CFIndex) -> CFTypeRef {
+     let Some(a) = (unsafe { collections::array(array) }) else {
+         return std::ptr::null();
+diff --git a/crates/corefoundation/src/lib.rs b/crates/corefoundation/src/lib.rs
+index 5613a6091e32cabf95f36da90749165e350becd3..55bfc062e3d87651a779a7ab774d97ee0b50ab0b 100644
+--- a/crates/corefoundation/src/lib.rs
++++ b/crates/corefoundation/src/lib.rs
+@@ -14,6 +14,9 @@ pub mod calendar;
+ pub mod callbacks;
+ pub mod collections;
+ pub mod decl;
++
++use base::CFTypeRef;
++use callbacks::Policy;
+ mod diskarbitration;
+ pub mod eightbit;
+ /// Only on Darwin: nowhere else is there another CoreFoundation to meet.
+@@ -52,8 +55,112 @@ pub fn bootstrap() {
+     stream::class();
+ }
+ 
++/// The interned string a constant name is spelled with, which is what the
++/// CoreFoundation globals hold.
++fn name_object(text: &str) -> u64 {
++    base::interned_name(text)
++}
++
++/// `CFUserNotificationRef CFUserNotificationCreate(CFAllocatorRef,
++/// CFTimeInterval, CFOptionFlags, SInt32 *, CFDictionaryRef)`.
++///
++/// There is no user-notification server on this host. The request is accepted
++/// as an object that carries nothing, so a caller that only needs a handle does
++/// not crash; nothing is ever shown and no reply arrives.
++///
++/// # Safety
++///
++/// `out_error` is null or writable.
++pub unsafe extern "C" fn CFUserNotificationCreate(
++    _allocator: CFTypeRef,
++    _timeout: f64,
++    _flags: u64,
++    out_error: *mut i32,
++    _dictionary: CFTypeRef,
++) -> CFTypeRef {
++    if !out_error.is_null() {
++        // SAFETY: writable, per the caller.
++        unsafe { out_error.write(0) };
++    }
++    collections::new_dictionary(
++        &[],
++        Policy::from_key_callbacks(),
++        Policy::from_type_callbacks(),
++        false,
++    )
++}
++
++/// `SInt32 CFUserNotificationDisplayAlert(CFTimeInterval, CFOptionFlags,
++/// CFURLRef, CFURLRef, CFURLRef, CFStringRef, CFStringRef, CFStringRef,
++/// CFOptionFlags *)`.
++///
++/// Nothing can be displayed, so the answer is the default button
++/// (`kCFUserNotificationDefaultResponse`). Nothing is written to the
++/// out-parameter, which callers treat as "no button was pressed".
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn CFUserNotificationDisplayAlert(
++    _timeout: f64,
++    _flags: u64,
++    _icon: CFTypeRef,
++    _sound: CFTypeRef,
++    _localization: CFTypeRef,
++    _title: CFTypeRef,
++    _message: CFTypeRef,
++    _default_button: CFTypeRef,
++    _response: *mut u64,
++) -> i32 {
++    0
++}
++
++/// `CFErrorRef CFErrorCreate(CFAllocatorRef, CFStringRef domain, CFIndex code,
++/// CFDictionaryRef userInfo)`.
++///
++/// Errors here are not consulted for behaviour; the object carries its code and
++/// description so a caller that logs one sees something meaningful.
++///
++/// # Safety
++///
++/// `domain` is null or a live string; `user_info` is null or a dictionary.
++pub unsafe extern "C" fn CFErrorCreate(
++    _allocator: CFTypeRef,
++    domain: CFTypeRef,
++    code: i64,
++    user_info: CFTypeRef,
++) -> CFTypeRef {
++    let domain = if domain.is_null() {
++        string::immortal("CFErrorDomain")
++    } else {
++        // SAFETY: a live string, retained for the dictionary.
++        unsafe { api::CFRetain(domain) };
++        domain
++    };
++    let code_object = collections::new_number(collections::Number::Integer(code));
++    let key_code = name_object("code") as CFTypeRef;
++    let key_domain = name_object("domain") as CFTypeRef;
++    let _ = user_info;
++    let error = collections::new_dictionary(
++        &[(key_code, code_object), (key_domain, domain)],
++        Policy::from_key_callbacks(),
++        Policy::from_type_callbacks(),
++        false,
++    );
++    // SAFETY: objects this function made. The dictionary kept its own reference
++    // to the retained domain; the immortal string needs none.
++    unsafe {
++        api::CFRelease(code_object);
++    }
++    error
++}
++
+ exports::exports! {
+     functions {
++        "CFRetain" => api::CFRetain,
++        "CFErrorCreate" => CFErrorCreate,
++        "CFUserNotificationDisplayAlert" => CFUserNotificationDisplayAlert,
++        "CFRelease" => api::CFRelease,
+         "CFAutorelease" => api::CFAutorelease,
+         "CFMakeCollectable" => api::CFMakeCollectable,
+         "CFGetRetainCount" => api::CFGetRetainCount,
+@@ -106,6 +213,11 @@ exports::exports! {
+             => api::CFStringGetMaximumSizeOfFileSystemRepresentation,
+         "CFArrayCreate" => api::CFArrayCreate,
+         "CFArrayApplyFunction" => api::CFArrayApplyFunction,
++        "CFArrayGetCount" => api::CFArrayGetCount,
++        "CFArrayGetValueAtIndex" => api::CFArrayGetValueAtIndex,
++        "CFArrayGetValues" => api::CFArrayGetValues,
++        "CFArrayCreateMutable" => api::CFArrayCreateMutable,
++        "CFArrayAppendValue" => api::CFArrayAppendValue,
+         "CFArrayExchangeValuesAtIndices" => api::CFArrayExchangeValuesAtIndices,
+         "CFArraySortValues" => api::CFArraySortValues,
+         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
+@@ -223,6 +335,15 @@ exports::exports! {
+         "CFRunLoopTimerIsValid" => api::CFRunLoopTimerIsValid,
+         "CFRunLoopGetNextTimerFireDate" => api::CFRunLoopGetNextTimerFireDate,
+     }
++    // `___NSDictionary0__` is the empty dictionary object itself, which the
++    // guest reaches through `__DATA`, not through a function.
++    data {
++        "___NSDictionary0__struct" => data_symbols()
++            .into_iter()
++            .find(|(name, _)| name == "___NSDictionary0__")
++            .map(|(_, cell)| cell)
++            .unwrap_or(0),
++    }
+     groups {
+         decl,
+         calendar,

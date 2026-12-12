@@ -1,0 +1,36 @@
+diff --git a/crates/foundation/src/urlsession.rs b/crates/foundation/src/urlsession.rs
+index a3eb83614cca2f4967da6b09cde78fbd36ed4bd8..d3e2c69b735bd3802dad165df8092f29f1909a70 100644
+--- a/crates/foundation/src/urlsession.rs
++++ b/crates/foundation/src/urlsession.rs
+@@ -351,6 +351,23 @@ unsafe extern "C" fn status_code(receiver: Id, _sel: Sel) -> i64 {
+     unsafe { response_of(receiver) }.map_or(0, |r| r.status as i64)
+ }
+ 
++/// `-[NSHTTPURLResponse valueForHTTPHeaderField:]`, case-insensitive as
++/// Foundation's is. wry's custom-protocol handler reads `Content-Type` from
++/// the response it built.
++unsafe extern "C" fn response_value_for_header_field(receiver: Id, _sel: Sel, name: Id) -> Id {
++    // SAFETY: a response this module made, and an `NSString` header name.
++    let Some(response) = (unsafe { response_of(receiver) }) else {
++        return std::ptr::null_mut();
++    };
++    // SAFETY: an `NSString` header name, per the method's prototype.
++    let wanted = unsafe { text(name) };
++    response
++        .headers
++        .iter()
++        .find(|(key, _)| key.eq_ignore_ascii_case(&wanted))
++        .map_or(std::ptr::null_mut(), |(_, value)| autoreleased_string(value))
++}
++
+ /// `-allHeaderFields`, keyed by the header name as it arrived.
+ unsafe extern "C" fn all_header_fields(receiver: Id, _sel: Sel) -> Id {
+     // SAFETY: the receiver is a response this module made.
+@@ -1096,6 +1113,7 @@ pub(crate) fn install() {
+     methods!(response, {
+         "statusCode" => status_code, c"q16@0:8";
+         "allHeaderFields" => all_header_fields, c"@16@0:8";
++        "valueForHTTPHeaderField:" => response_value_for_header_field, c"@24@0:8@16";
+         "initWithURL:statusCode:HTTPVersion:headerFields:"
+             => init_with_url_status_code_http_version_header_fields, c"@48@0:8@16q24@32@40";
+     });

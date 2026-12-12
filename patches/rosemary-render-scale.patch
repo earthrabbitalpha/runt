@@ -1,0 +1,90 @@
+diff --git a/crates/appkit/src/layer.rs b/crates/appkit/src/layer.rs
+index 8dd0b59..237affe 100644
+--- a/crates/appkit/src/layer.rs
++++ b/crates/appkit/src/layer.rs
+@@ -233,7 +233,7 @@ fn is_layer(object: Id) -> bool {
+ }
+ 
+ unsafe extern "C" fn contents_scale(receiver: Id, _sel: Sel) -> f64 {
+-    layer_of(receiver).contents_scale
++    layer_of(receiver).contents_scale * render_scale_factor()
+ }
+ 
+ /// `-setContentsScale:`, which refuses a scale of zero.
+@@ -548,6 +548,23 @@ unsafe extern "C" fn pixel_format(receiver: Id, _sel: Sel) -> u64 {
+     metal_layer_of(receiver).pixel_format
+ }
+ 
++/// Render-scale factor from `ROSEMARY_RENDER_SCALE` (a fraction like
++/// `0.67`), clamped to (0, 1]. Multiplied into the CALayer
++/// `contentsScale` getter, which is what the guest sizes its render
++/// targets from — the same consistency a fractional display scale
++/// has — while bounds and input coordinates stay in unscaled points.
++/// The presenter blits the smaller drawable back up to the window.
++pub fn render_scale_factor() -> f64 {
++    static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
++    *SCALE.get_or_init(|| {
++        std::env::var("ROSEMARY_RENDER_SCALE")
++            .ok()
++            .and_then(|v| v.trim().parse::<f64>().ok())
++            .filter(|v| v.is_finite() && *v > 0.0)
++            .map_or(1.0, |v| v.min(1.0))
++    })
++}
++
+ unsafe extern "C" fn set_drawable_size(receiver: Id, _sel: Sel, size: NSSize) {
+     metal_layer_of(receiver).drawable_size = size;
+ }
+diff --git a/crates/metal/src/present.rs b/crates/metal/src/present.rs
+index ee53c9c..df94782 100644
+--- a/crates/metal/src/present.rs
++++ b/crates/metal/src/present.rs
+@@ -170,6 +170,14 @@ pub(crate) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
+         };
+         width = w;
+         height = h;
++        // Match the scaled backing factors the guest reads: with no
++        // explicit drawableSize the fallback is bounds-sized, and the
++        // guest sizes its targets at bounds * backingScaleFactor.
++        let factor = appkit::layer::render_scale_factor() as f32;
++        if factor < 1.0 {
++            width = ((width as f32 * factor).round() as u32).max(1);
++            height = ((height as f32 * factor).round() as u32).max(1);
++        }
+     }
+     let pixel_format = send_u64(receiver, "pixelFormat");
+     let pixel_format = if pixel_format == MTL_PIXEL_FORMAT_INVALID {
+diff --git a/crates/metal/src/swapchain/present.rs b/crates/metal/src/swapchain/present.rs
+index 91afd3b..c8be9b3 100644
+--- a/crates/metal/src/swapchain/present.rs
++++ b/crates/metal/src/swapchain/present.rs
+@@ -231,6 +231,20 @@ pub(super) fn whole_color() -> vk::ImageSubresourceLayers {
+ ///
+ /// Recording into `command_buffer`, with both images belonging to `device`
+ /// and in the layouts named.
++/// The upscale filter for present blits, from
++/// `ROSEMARY_PRESENT_FILTER` (`nearest` for nearest-neighbour,
++/// anything else linear).
++fn present_filter() -> vk::Filter {
++    static NEAREST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if *NEAREST.get_or_init(|| {
++        std::env::var("ROSEMARY_PRESENT_FILTER").as_deref() == Ok("nearest")
++    }) {
++        vk::Filter::NEAREST
++    } else {
++        vk::Filter::LINEAR
++    }
++}
++
+ pub(super) unsafe fn blit(
+     device: &ash::Device,
+     command_buffer: vk::CommandBuffer,
+@@ -257,7 +271,7 @@ pub(super) unsafe fn blit(
+             target,
+             target_layout,
+             &[region],
+-            vk::Filter::LINEAR,
++            present_filter(),
+         )
+     };
+ }

@@ -1,0 +1,332 @@
+diff --git a/crates/foundation/src/timer.rs b/crates/foundation/src/timer.rs
+index 568760a9b8cc0cc36dddcf4c23e0307e2ed76059..4d8d8b78efee04fbd930a71b906516b618ede8db 100644
+--- a/crates/foundation/src/timer.rs
++++ b/crates/foundation/src/timer.rs
+@@ -31,6 +31,11 @@ pub struct Timer {
+     interval: f64,
+     repeats: usize,
+     passes_timer: usize,
++    /// The block a block-backed timer runs, copied; null for a selector timer.
++    /// `+[NSTimer timerWithTimeInterval:repeats:block:]` is what a guest that
++    /// schedules work on the main run loop uses, and its callback never runs
++    /// unless the block is kept here.
++    block: Id,
+ }
+ 
+ pub const DATE_INSTANCE_SIZE: usize = size_of::<Date>();
+@@ -192,7 +197,7 @@ static SCHEDULED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new(
+ /// One turn of a timer: send the selector to the target.
+ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+     let object = info as Id;
+-    let (target, selector, repeats, user_info, passes_timer) = {
++    let (target, selector, repeats, user_info, passes_timer, block) = {
+         let timer = timer_of(object);
+         (
+             timer.target,
+@@ -200,8 +205,18 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
+             timer.repeats,
+             timer.user_info,
+             timer.passes_timer,
++            timer.block,
+         )
+     };
++    if !block.is_null() {        // `+timerWithTimeInterval:repeats:block:` takes `void (^)(NSTimer *)`.
++        // SAFETY: the block this module copied, with that prototype.
++        unsafe { crate::block::call_with(block, object) };
++        if repeats == 0 {
++            // SAFETY: `-invalidate` is `void (id, SEL)`.
++            unsafe { invalidate(object, objc::sel::get("invalidate")) };
++        }
++        return;
++    }
+     if target.is_null() || selector.is_null() {
+         return;
+     }
+@@ -258,6 +273,39 @@ fn make(
+         (*object).repeats = repeats as usize;
+         (*object).passes_timer = passes_timer as usize;
+         (*object).timer = std::ptr::null();
++        (*object).block = std::ptr::null_mut();
++    }
++    let object = object as Id;
++    if schedule {
++        add_to_main_loop(object);
++    }
++    objc::arc::autorelease(object)
++}
++
++/// Build a block-backed timer, scheduling it on the main loop if asked.
++///
++/// `+[NSTimer timerWithTimeInterval:repeats:block:]` is how a program queues
++/// work for the main run loop without a target and selector; the block is
++/// copied and released with the timer.
++fn make_block(interval: f64, block: Id, repeats: bool, schedule: bool) -> Id {    let class = objc::class::lookup(c"NSTimer").expect("registered by this module");
++    // SAFETY: `Timer` is the layout the class was registered with.
++    let object = unsafe { corefoundation::base::allocate::<Timer>(class) };
++    let interval = interval.max(0.0001);
++    // SAFETY: freshly allocated; every field is written before it is read. The
++    // block is copied, so the caller may release its own reference at once.
++    unsafe {
++        (*object).target = std::ptr::null_mut();
++        (*object).user_info = std::ptr::null_mut();
++        (*object).selector = std::ptr::null_mut();
++        (*object).interval = interval;
++        (*object).repeats = repeats as usize;
++        (*object).passes_timer = 1;
++        (*object).timer = std::ptr::null();
++        (*object).block = if block.is_null() {
++            std::ptr::null_mut()
++        } else {
++            objc::block::copy(block)
++        };
+     }
+     let object = object as Id;
+     if schedule {
+@@ -328,6 +376,29 @@ unsafe extern "C" fn unscheduled_timer(
+     )
+ }
+ 
++/// `+[NSTimer timerWithTimeInterval:repeats:block:]`, which the caller then
++/// schedules with `-[NSRunLoop addTimer:forMode:]`.
++unsafe extern "C" fn timer_with_block(
++    _class: Id,
++    _sel: Sel,
++    interval: f64,
++    repeats: u8,
++    block: Id,
++) -> Id {
++    make_block(interval, block, repeats != 0, false)
++}
++
++/// `+[NSTimer scheduledTimerWithTimeInterval:repeats:block:]`.
++unsafe extern "C" fn scheduled_timer_with_block(
++    _class: Id,
++    _sel: Sel,
++    interval: f64,
++    repeats: u8,
++    block: Id,
++) -> Id {
++    make_block(interval, block, repeats != 0, true)
++}
++
+ unsafe extern "C" fn perform_after_delay(
+     receiver: Id,
+     _sel: Sel,
+@@ -392,8 +463,85 @@ unsafe extern "C" fn cancel_previous_performs_matching(
+     });
+ }
+ 
+-unsafe extern "C" fn invalidate(receiver: Id, _sel: Sel) {
++/// The state owned by a `-performSelectorOnMainThread:...` queue entry.
++///
++/// Both objects are retained before the entry is submitted. This is necessary
++/// even for the synchronous case: another thread can release either object
++/// while the caller is waiting for the main thread to run it.
++struct MainThreadPerform {
++    receiver: Id,
++    selector: Sel,
++    object: Id,
++}
++
++/// Invoke one main-thread selector and release the queue entry's ownership.
++///
++/// # Safety
++///
++/// `context` must be a `Box<MainThreadPerform>` made by
++/// [`perform_on_main_thread`] and consumed exactly once.
++unsafe extern "C" fn run_main_thread_perform(context: *mut c_void) {
++    let perform = unsafe { Box::from_raw(context.cast::<MainThreadPerform>()) };
++    // Resolve here, on the main thread. Besides matching normal message
++    // delivery, this lets a method installed after submission be the one run.
++    let Some(method) = (unsafe { objc::object::class_of(perform.receiver) })
++        .and_then(|class| class.method(perform.selector))
++    else {
++        objc::fail!(
++            "-performSelectorOnMainThread:withObject:waitUntilDone: target does not respond to selector"
++        );
++    };
++    // SAFETY: this API requires a selector whose method takes one object.
++    let function: unsafe extern "C" fn(Id, Sel, Id) =
++        unsafe { std::mem::transmute(method.implementation()) };
++    // SAFETY: the retained receiver and argument are live for this call.
++    unsafe { function(perform.receiver, perform.selector, perform.object) };
++    objc::arc::release(perform.object);
++    objc::arc::release(perform.receiver);
++}
++
++unsafe extern "C" fn perform_on_main_thread(
++    receiver: Id,
++    _sel: Sel,
++    selector: Sel,
++    object: Id,
++    wait: i8,
++) {
++    let perform = Box::new(MainThreadPerform {
++        receiver: objc::arc::retain(receiver),
++        selector,
++        object: objc::arc::retain(object),
++    });
++    let context = Box::into_raw(perform) as u64;
++    let function = run_main_thread_perform as *const () as u64;
++    let main = darwin::dispatch::queue::main_queue();
++    // SAFETY: the boxed context is consumed exactly once by the function. A
++    // synchronous submission returns only after that has happened; an
++    // asynchronous one transfers ownership to the queue.
++    unsafe {
++        if wait != 0 {
++            darwin::dispatch::queue::sync_f(main, context, function);
++        } else {
++            darwin::dispatch::queue::async_f(main, context, function);
++        }
++    }
++}
++
++/// Give back what a timer retained: its target, user info, and block.
++unsafe extern "C" fn timer_dealloc(receiver: Id, _sel: Sel) {
+     let timer = timer_of(receiver);
++    // SAFETY: null or objects this module retained in `make`/`make_block`.
++    unsafe {
++        objc::arc::release(timer.target);
++        objc::arc::release(timer.user_info);
++    }
++    if !timer.block.is_null() {
++        objc::block::release(timer.block);
++    }
++    objc::arc::finalize(receiver);
++}
++
++unsafe extern "C" fn invalidate(receiver: Id, _sel: Sel) {    let timer = timer_of(receiver);
+     if timer.timer.is_null() {
+         return;
+     }
+@@ -454,8 +602,7 @@ unsafe extern "C" fn current_run_loop(class: Id, _sel: Sel) -> Id {
+     }) as Id
+ }
+ 
+-unsafe extern "C" fn add_timer_for_mode(_receiver: Id, _sel: Sel, timer: Id, _mode: Id) {
+-    if !timer.is_null() {
++unsafe extern "C" fn add_timer_for_mode(_receiver: Id, _sel: Sel, timer: Id, _mode: Id) {    if !timer.is_null() {
+         add_to_main_loop(timer);
+     }
+ }
+@@ -540,9 +687,13 @@ pub(crate) fn install() {
+             => scheduled_timer, c"@48@0:8d16@24:32@40c48";
+         "timerWithTimeInterval:target:selector:userInfo:repeats:"
+             => unscheduled_timer, c"@48@0:8d16@24:32@40c48";
++        "timerWithTimeInterval:repeats:block:" => timer_with_block, c"@40@0:8d16c24@?32";
++        "scheduledTimerWithTimeInterval:repeats:block:"
++            => scheduled_timer_with_block, c"@40@0:8d16c24@?32";
+     });
+     methods!(timer_class, {
+         "invalidate" => invalidate, c"v16@0:8";
++        "dealloc" => timer_dealloc, c"v16@0:8";
+         "isValid" => is_valid, c"B16@0:8";
+         "fire" => timer_fire, c"v16@0:8";
+         "userInfo" => user_info, c"@16@0:8";
+@@ -601,6 +752,7 @@ mod tests {
+ 
+     static REPEATED: AtomicUsize = AtomicUsize::new(0);
+     static ONCE: AtomicUsize = AtomicUsize::new(0);
++    static MAIN_THREAD_ARGUMENT: AtomicUsize = AtomicUsize::new(0);
+ 
+     unsafe extern "C" fn repeated(_receiver: Id, _sel: Sel, _timer: Id) {
+         REPEATED.fetch_add(1, Ordering::SeqCst);
+@@ -610,6 +762,10 @@ mod tests {
+         ONCE.fetch_add(1, Ordering::SeqCst);
+     }
+ 
++    unsafe extern "C" fn performed_on_main(_receiver: Id, _sel: Sel, object: Id) {
++        MAIN_THREAD_ARGUMENT.store(object as usize, Ordering::SeqCst);
++    }
++
+     static CANCEL_ARGUMENTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+     static CANCEL_ALL: AtomicUsize = AtomicUsize::new(0);
+ 
+@@ -635,6 +791,87 @@ mod tests {
+         objc::object::create_instance(class, 0)
+     }
+ 
++    /// A deferred main-thread perform owns its target and argument until the
++    /// main queue delivers the selector.
++    #[test]
++    fn a_selector_is_deferred_to_the_main_queue() {
++        let receiver = target(c"RosemaryTestMainThreadPerformTarget", performed_on_main);
++        let object = target(c"RosemaryTestMainThreadPerformObject", once);
++        let expected = object as usize;
++        MAIN_THREAD_ARGUMENT.store(0, Ordering::SeqCst);
++
++        // SAFETY: both objects are live and `tick:` takes one object.
++        unsafe {
++            perform_on_main_thread(
++                receiver,
++                objc::sel::get("performSelectorOnMainThread:withObject:waitUntilDone:"),
++                objc::sel::get("tick:"),
++                object,
++                0,
++            );
++        }
++        assert_eq!(MAIN_THREAD_ARGUMENT.load(Ordering::SeqCst), 0);
++        objc::arc::release(receiver);
++        objc::arc::release(object);
++
++        darwin::dispatch::queue::drain_main();
++        assert_eq!(MAIN_THREAD_ARGUMENT.load(Ordering::SeqCst), expected);
++    }
++
++    /// The block form of a timer runs with the timer object as its argument,
++    /// and repeats until it is invalidated. The executor schedules every
++    /// WebSocket callback this way.
++    #[test]
++    fn a_block_timer_fires_with_the_timer() {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        static FIRED: AtomicUsize = AtomicUsize::new(0);
++        static SEEN: AtomicUsize = AtomicUsize::new(0);
++
++        unsafe extern "C" fn tick(_block: Id, timer: Id) {
++            FIRED.fetch_add(1, Ordering::SeqCst);
++            SEEN.store(timer as usize, Ordering::SeqCst);
++        }
++
++        crate::bootstrap();
++        FIRED.store(0, Ordering::SeqCst);
++        SEEN.store(0, Ordering::SeqCst);
++        let pool = objc::arc::pool_push();
++        let block = crate::block::fake::block(tick as *const std::ffi::c_void);
++        // SAFETY: the class method's prototype, and a live block.
++        let timer = unsafe {
++            timer_with_block(
++                std::ptr::null_mut(),
++                objc::sel::get("timerWithTimeInterval:repeats:block:"),
++                0.005,
++                1,
++                block.id(),
++            )
++        };
++        assert!(!timer.is_null());
++        add_to_main_loop(timer);
++        assert_eq!(unsafe { is_valid(timer, objc::sel::get("isValid")) }, 1);
++
++        for _ in 0..100 {
++            if FIRED.load(Ordering::SeqCst) >= 2 {
++                break;
++            }
++            corefoundation::runloop::main().run_in_mode(
++                corefoundation::runloop::DEFAULT_MODE,
++                0.01,
++                false,
++            );
++        }
++        assert!(
++            FIRED.load(Ordering::SeqCst) >= 2,
++            "the block timer did not repeat"
++        );
++        assert_eq!(SEEN.load(Ordering::SeqCst), timer as usize);
++
++        // SAFETY: `-invalidate` is `void (id, SEL)`.
++        unsafe { invalidate(timer, objc::sel::get("invalidate")) };
++        objc::arc::pool_pop(pool);
++    }
++
+     /// A scheduled repeating timer fires from the run loop, and stops when it is
+     /// invalidated.
+     #[test]

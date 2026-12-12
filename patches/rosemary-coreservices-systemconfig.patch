@@ -1,0 +1,253 @@
+diff --git a/crates/coreservices/src/lib.rs b/crates/coreservices/src/lib.rs
+index 99e0bb26c581afcfb3fa0a3ef567da0be32631df..1e1aa4c01ed9fbb396565a83e39b20c0a3190926 100644
+--- a/crates/coreservices/src/lib.rs
++++ b/crates/coreservices/src/lib.rs
+@@ -9,6 +9,7 @@ pub mod events;
+ pub mod files;
+ pub mod icons;
+ pub mod process;
++pub mod systemconfig;
+ pub mod resources;
+ pub mod textencoding;
+ pub mod uti;
+@@ -20,6 +21,7 @@ exports::group! {
+     files,
+     icons,
+     process,
++    systemconfig,
+     resources,
+     textencoding,
+     uti,
+diff --git a/crates/coreservices/src/process.rs b/crates/coreservices/src/process.rs
+index 4e6220e66383b6be10a0fcf53055188353431f44..eda1a828ee0b78c1db278abb489c472a205901d6 100644
+--- a/crates/coreservices/src/process.rs
++++ b/crates/coreservices/src/process.rs
+@@ -210,9 +210,35 @@ pub unsafe extern "C" fn CSCopyMachineName() -> *mut c_void {
+     foundation::string::from_str(&name).cast()
+ }
+ 
++/// `CFArrayRef LSCopyApplicationURLsForBundleIdentifier(CFStringRef,
++/// CFErrorRef *)`.
++///
++/// There is no Launch Services database here, so no bundle is registered under
++/// any identifier; an empty array is the answer Apple gives for an identifier
++/// nothing claims.
++///
++/// # Safety
++///
++/// `error` is null or writable.
++pub unsafe extern "C" fn LSCopyApplicationURLsForBundleIdentifier(
++    _identifier: *mut c_void,
++    error: *mut *mut c_void,
++) -> *mut c_void {
++    if !error.is_null() {
++        // SAFETY: writable, per the caller.
++        unsafe { error.write(std::ptr::null_mut()) };
++    }
++    corefoundation::collections::new_array(
++        &[],
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    ) as *mut c_void
++}
++
+ exports::exports! {
+     functions {
+         "CSCopyMachineName" => CSCopyMachineName,
++        "LSCopyApplicationURLsForBundleIdentifier" => LSCopyApplicationURLsForBundleIdentifier,
+         "GetCurrentProcess" => GetCurrentProcess,
+         "GetFrontProcess" => GetFrontProcess,
+         "SameProcess" => SameProcess,
+diff --git a/crates/coreservices/src/systemconfig.rs b/crates/coreservices/src/systemconfig.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fda9012ca71e2c8e2380a0fbd2d304a9c8dfd0ad
+--- /dev/null
++++ b/crates/coreservices/src/systemconfig.rs
+@@ -0,0 +1,173 @@
++//! SystemConfiguration's dynamic store.
++//!
++//! Software that watches the host's network state opens a store and asks for
++//! keys in it. This runtime has no dynamic store server, so a store is a
++//! handle that answers "nothing" for every key: no notifications, no values,
++//! and no faults.
++
++#![allow(non_snake_case)]
++
++use std::ffi::c_void;
++
++type OSStatus = i32;
++const OK: OSStatus = 0;
++const ERR: OSStatus = -1;
++
++/// `SCDynamicStoreRef SCDynamicStoreCreateWithOptions(CFAllocatorRef,
++/// CFStringRef, CFDictionaryRef, SCDynamicStoreCallBack, SCDynamicStoreContext *)`.
++///
++/// # Safety
++///
++/// `store` is null or writable.
++pub unsafe extern "C" fn SCDynamicStoreCreateWithOptions(
++    _allocator: *mut c_void,
++    _name: *mut c_void,
++    _options: *mut c_void,
++    _callback: *mut c_void,
++    _context: *mut c_void,
++) -> *mut c_void {
++    // A one-word handle is enough: nothing dereferences it.
++    Box::into_raw(Box::new(0u64)).cast()
++}
++
++/// `CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef, CFStringRef)`.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SCDynamicStoreCopyValue(
++    _store: *mut c_void,
++    _key: *mut c_void,
++) -> *mut c_void {
++    std::ptr::null_mut()
++}
++
++/// `CFDictionaryRef SCDynamicStoreCopyMultiple(SCDynamicStoreRef, CFArrayRef,
++/// CFArrayRef)`.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SCDynamicStoreCopyMultiple(
++    _store: *mut c_void,
++    _keys: *mut c_void,
++    _patterns: *mut c_void,
++) -> *mut c_void {
++    corefoundation::collections::new_dictionary(
++        &[],
++        corefoundation::callbacks::Policy::from_key_callbacks(),
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    ) as *mut c_void
++}
++
++/// `CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef, CFStringRef)`.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SCDynamicStoreCopyKeyList(
++    _store: *mut c_void,
++    _pattern: *mut c_void,
++) -> *mut c_void {
++    corefoundation::collections::new_array(
++        &[],
++        corefoundation::callbacks::Policy::from_type_callbacks(),
++        false,
++    ) as *mut c_void
++}
++
++/// `Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef, CFArrayRef,
++/// CFArrayRef)`.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SCDynamicStoreSetNotificationKeys(
++    _store: *mut c_void,
++    _keys: *mut c_void,
++    _patterns: *mut c_void,
++) -> u8 {
++    1
++}
++
++/// `CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef,
++/// SCDynamicStoreRef, CFIndex)`: no source, because no key ever changes.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SCDynamicStoreCreateRunLoopSource(
++    _allocator: *mut c_void,
++    _store: *mut c_void,
++    _order: isize,
++) -> *mut c_void {
++    std::ptr::null_mut()
++}
++
++/// `void CFRelease(CFTypeRef)`-style disposal for a store handle.
++///
++/// # Safety
++///
++/// `store` is null or a handle this module made.
++pub unsafe extern "C" fn SCDynamicStoreRelease(store: *mut c_void) {
++    if store.is_null() {
++        return;
++    }
++    // SAFETY: the handle `SCDynamicStoreCreateWithOptions` boxed.
++    drop(unsafe { Box::from_raw(store as *mut u64) });
++}
++
++/// `OSStatus SCDynamicStoreSetValue(SCDynamicStoreRef, CFStringRef,
++/// CFPropertyListRef)`: nothing is stored.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SCDynamicStoreSetValue(
++    _store: *mut c_void,
++    _key: *mut c_void,
++    _value: *mut c_void,
++) -> OSStatus {
++    ERR
++}
++
++/// `void SCDynamicStoreSetDispatchQueue(SCDynamicStoreRef, dispatch_queue_t)`.
++///
++/// # Safety
++///
++/// None beyond being called as the C function it is.
++pub unsafe extern "C" fn SCDynamicStoreSetDispatchQueue(
++    _store: *mut c_void,
++    _queue: *mut c_void,
++) -> u8 {
++    1
++}
++
++#[allow(dead_code)]
++const _: OSStatus = OK;
++
++exports::exports! {
++    functions {
++        "SCDynamicStoreCreateWithOptions" => SCDynamicStoreCreateWithOptions,
++        "SCDynamicStoreCopyValue" => SCDynamicStoreCopyValue,
++        "SCDynamicStoreCopyMultiple" => SCDynamicStoreCopyMultiple,
++        "SCDynamicStoreCopyKeyList" => SCDynamicStoreCopyKeyList,
++        "SCDynamicStoreSetNotificationKeys" => SCDynamicStoreSetNotificationKeys,
++        "SCDynamicStoreCreateRunLoopSource" => SCDynamicStoreCreateRunLoopSource,
++        "SCDynamicStoreRelease" => SCDynamicStoreRelease,
++        "SCDynamicStoreSetValue" => SCDynamicStoreSetValue,
++        "SCDynamicStoreSetDispatchQueue" => SCDynamicStoreSetDispatchQueue,
++    }
++    data {
++        "_kSCDynamicStoreUseSessionKeys" => dynamic_store_keys(),
++    }
++}
++
++/// `CFStringRef kSCDynamicStoreUseSessionKeys`, as a run-time key.
++fn dynamic_store_keys() -> u64 {
++    corefoundation::base::global_cell(
++        "_kSCDynamicStoreUseSessionKeys",
++        corefoundation::base::interned_name("kSCDynamicStoreUseSessionKeys"),
++    )
++}
+diff --git a/crates/rosemary/src/frameworks.rs b/crates/rosemary/src/frameworks.rs
+index 5f9b355557973eefe4a54a68fcfe50fbf82722a9..ea7490b36349b450770f31421db0ca8c80ed6c74 100644
+--- a/crates/rosemary/src/frameworks.rs
++++ b/crates/rosemary/src/frameworks.rs
+@@ -248,6 +248,9 @@ static FRAMEWORKS: &[Framework] = &[
+                 framework!("Security"),
+                 LIBOBJC,
+                 LIBSYSTEM,
++                // A `dlopen` of SystemConfiguration by path finds the dynamic-store
++                // shims through this row, which is where a Mac would link them.
++                "/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",
+             ],
+         },
+     },

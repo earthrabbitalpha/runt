@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runt workspace: pure-Rust core plus the GUI (GPL-3.0-or-later).
+
+[workspace]
+resolver = "2"
+members = ["crates/runt-core", "crates/runt-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/pettytheftcars/runt"
+rust-version = "1.99"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate", "_deflate-any"] }
+ureq = { version = "3", features = ["rustls"] }
+regex = "1"
+notify-rust = "4"
+
+# Fast incremental dev builds. opt-level 0 + no debuginfo + many codegen
+# units trade debug quality for compile speed. (The Cranelift backend
+# was evaluated here and removed — see .cargo/config.toml.)
+[profile.dev]
+incremental = true
+codegen-units = 256
+debug = false
+debug-assertions = true
+overflow-checks = true
+
+# Release: thin LTO (much faster to link than fat LTO for the egui
+# dependency tree, especially with mold) while keeping opt-level 3.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

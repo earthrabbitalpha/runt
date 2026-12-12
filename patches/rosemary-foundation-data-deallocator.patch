@@ -1,0 +1,46 @@
+diff --git a/crates/foundation/src/collections.rs b/crates/foundation/src/collections.rs
+index 4ee2ddc22bf4bbc6da19e84fb2d13cf42481fcf2..eb7d7e022d916539daf2f6d38aa4cec46cda57ef 100644
+--- a/crates/foundation/src/collections.rs
++++ b/crates/foundation/src/collections.rs
+@@ -2047,6 +2047,33 @@ unsafe extern "C" fn data_init_no_copy(
+     unsafe { data_init_no_copy_free(receiver, sel, bytes, length, true) }
+ }
+ 
++/// `-initWithBytesNoCopy:length:deallocator:`.
++///
++/// Data here owns a `Vec`, so the bytes are copied and the caller's block is
++/// invoked exactly as Apple's initialiser would invoke it after taking the
++/// buffer. That lets a caller release or hand off its allocation; failing to
++/// call it would leak.
++unsafe extern "C" fn data_init_no_copy_deallocator(
++    receiver: Id,
++    _sel: Sel,
++    bytes: *mut u8,
++    length: usize,
++    deallocator: Id,
++) -> Id {
++    // SAFETY: the caller says `bytes` covers `length` bytes.
++    let copy = unsafe { raw(bytes, length) }.to_vec();
++    if !deallocator.is_null() {
++        // SAFETY: the invoke a live block literal carries.
++        if let Some(entry) = unsafe { objc::block::invoke(deallocator) } {
++            type Deallocator = unsafe extern "C" fn(Id, *mut u8, usize);
++            // SAFETY: the block's own `void (^)(void *, NSUInteger)` prototype.
++            let call: Deallocator = unsafe { std::mem::transmute(entry) };
++            unsafe { call(deallocator, bytes, length) };
++        }
++    }
++    replace_receiver(receiver, copy)
++}
++
+ unsafe extern "C" fn data_init_with_contents_of_file(receiver: Id, sel: Sel, path: Id) -> Id {
+     objc::arc::release(receiver);
+     // SAFETY: forwarded; the answer is autoreleased, and `-init` answers +1.
+@@ -3077,6 +3104,7 @@ pub(crate) fn install() {
+         "initWithBytes:length:" => data_init_with_bytes, c"@32@0:8r^v16Q24";
+         "initWithBytesNoCopy:length:" => data_init_no_copy, c"@32@0:8^v16Q24";
+         "initWithBytesNoCopy:length:freeWhenDone:" => data_init_no_copy_free, c"@36@0:8^v16Q24B32";
++        "initWithBytesNoCopy:length:deallocator:" => data_init_no_copy_deallocator, c"@40@0:8^v16Q24@?32";
+         "initWithContentsOfFile:" => data_init_with_contents_of_file, c"@24@0:8@16";
+         "copy" => data_copy, c"@16@0:8";
+         "copyWithZone:" => data_copy_with_zone, c"@24@0:8^v16";

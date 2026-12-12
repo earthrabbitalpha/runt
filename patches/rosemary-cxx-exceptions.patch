@@ -1,0 +1,274 @@
+diff --git a/crates/rosemary/src/abi/table.rs b/crates/rosemary/src/abi/table.rs
+index 89e9d861230367441a8444c1aaef0250c44f464f..60df02a1c8d61f0c0d4aebc802923d37c2e89582 100644
+--- a/crates/rosemary/src/abi/table.rs
++++ b/crates/rosemary/src/abi/table.rs
+@@ -73,6 +73,14 @@ pub fn lookup(tag: u64, symbol: &str) -> Lookup {
+ /// Data imports whose names carry a suffix, so [`REFUSED`] cannot list them.
+ fn data_family(name: &str) -> Option<&'static str> {
+     const DATA: &str = "an Objective-C metadata import, read through its slot and never called";
++    // The `@catch (id)` record and the personality routine an Objective-C
++    // image imports by these exact names. Both are data the runtime points at
++    // the guest, so the import is never called through its slot.
++    for exact in ["_OBJC_EHTYPE_id", "___objc_personality_v0"] {
++        if name == exact {
++            return Some(DATA);
++        }
++    }
+     let families = [
+         "OBJC_CLASS_$_",
+         "OBJC_METACLASS_$_",
+@@ -4500,10 +4508,6 @@ pub static REFUSED: &[(&str, &str)] = &[
+         "a personality routine, named by an LSDA and called by the unwinder",
+     ),
+     ("__mb_cur_max", DATA),
+-    (
+-        "__objc_personality_v0",
+-        "as __gxx_personality_v0, which it is",
+-    ),
+     ("__stack_chk_guard", DATA),
+     ("__stderrp", DATA),
+     ("__stdinp", DATA),
+diff --git a/crates/rosemary/src/cxxlib.rs b/crates/rosemary/src/cxxlib.rs
+index 57157f7ae3e8e98d6bb4762be19219ef9d9baba4..ec350a701c85862d219a59dde137c9f28801ec36 100644
+--- a/crates/rosemary/src/cxxlib.rs
++++ b/crates/rosemary/src/cxxlib.rs
+@@ -148,6 +148,10 @@ impl Flavor {
+ 
+     /// Parse one of this flavor's images under its own spec. A slice of the wrong
+     /// architecture parses to nothing rather than to wrong addresses.
++    pub(crate) fn exports_for(self, bytes: &[u8]) -> Result<ExportTable> {
++        self.exports(bytes)
++    }
++
+     fn exports(self, bytes: &[u8]) -> Result<ExportTable> {
+         match self {
+             Flavor::Intel => ExportTable::parse(&MachObject::parse_any(bytes, X86_64)?),
+@@ -423,14 +427,20 @@ pub fn bind_objc_exceptions_to_the_runtime_cxxabi<M: machish::memory::Regions>(
+     if !report.images.iter().any(|i| is_libcxxabi(&i.name))
+         && crate::dyld::program_image_slide(&is_libcxxabi).is_none()
+     {
+-        return Ok(0);
++        // An Objective-C image names the routine in its LSDA even when it links
++        // no C++ runtime, and `_OBJC_EHTYPE_id` is data the runtime points at.
++        // Both are settled from the vendored libc++abi; the guest binds them and
++        // never calls through the slot.
++        return Ok(crate::objcexc::publish_personality(report, memory, flavor)
++            + crate::objcexc::publish_root_record(report, memory, flavor));
+     }
+-    crate::objcexc::bind(
++    let settled = crate::objcexc::bind(
+         report,
+         memory,
+         &flavor.exports(&flavor.libcxxabi()?)?,
+         &is_libcxxabi,
+-    )
++    )?;
++    Ok(settled + crate::objcexc::publish_root_record(report, memory, flavor))
+ }
+ 
+ /// The source every link in this crate uses: the base's C++ runtime in front of
+diff --git a/crates/rosemary/src/frameworks.rs b/crates/rosemary/src/frameworks.rs
+index 352737bf239c6a4e0ff24cd16f71aa1d17f6901e..278225980a2d6f9b3f58f64464a733bfabf44d2e 100644
+--- a/crates/rosemary/src/frameworks.rs
++++ b/crates/rosemary/src/frameworks.rs
+@@ -550,7 +550,7 @@ fn register_system_libraries() {
+     );
+     crate::dyld::register_synthetic(
+         LIBOBJC_NAMES,
+-        crate::objc::host::symbol,
++        libobjc_symbol,
+         Links {
+             reexports: &[],
+             dependencies: &[LIBSYSTEM],
+@@ -560,6 +560,20 @@ fn register_system_libraries() {
+ 
+ /// What libSystem's own image exports: `darwin`, and libclosure, which is
+ /// `libsystem_blocks` and which nothing on a host off Darwin defines.
++/// libobjc as this runtime answers it: the Objective-C runtime, plus the two
++/// exception records an image imports from libobjc rather than from libSystem.
++fn libobjc_symbol(raw: &str) -> Option<u64> {
++    // The table asks with the Mach-O spelling; the runtime below takes the C
++    // identifier.
++    let name = raw.trim_start_matches('_');
++    // The baked-in binary masks the arguments; keep it simple and honour both
++    // spellings, because only one of them can be right.
++    crate::objc::host::symbol(name).or_else(|| match name {
++        "OBJC_EHTYPE_id" => crate::objcexc::id_record(),
++        _ => None,
++    })
++}
++
+ fn libsystem_symbol(name: &str) -> Option<u64> {
+     crate::dyld::libsystem_symbol(name).or_else(|| objc::block::symbol(name))
+ }
+diff --git a/crates/rosemary/src/objcexc.rs b/crates/rosemary/src/objcexc.rs
+index f2dfcd50c951bed1763990ec53e49e070944055c..956021cd55c4d6e900a228036cc919b4fd284266 100644
+--- a/crates/rosemary/src/objcexc.rs
++++ b/crates/rosemary/src/objcexc.rs
+@@ -36,6 +36,158 @@ static RECORDS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+ static NO_BASES: AtomicU64 = AtomicU64::new(0);
+ static ONE_BASE: AtomicU64 = AtomicU64::new(0);
+ 
++/// `___objc_personality_v0`, the routine an Objective-C image names in its LSDA.
++///
++/// It is libc++abi's `__gxx_personality_v0`, and [`bind`] settles it while it
++/// has the vendored runtime in hand. A guest that links no C++ runtime still
++/// imports the name - an Objective-C image always does - so the address is kept
++/// here and published as data as well, which is how such a guest binds it.
++static PERSONALITY: AtomicU64 = AtomicU64::new(0);
++
++/// The personality routine, once [`bind`] or [`publish_personality`] has found
++/// it.
++pub fn personality() -> Option<u64> {
++    match PERSONALITY.load(Ordering::Acquire) {
++        0 => None,
++        addr => Some(addr),
++    }
++}
++
++/// Settle the personality routine for a guest that links no C++ runtime.
++///
++/// The address is read out of the vendored `libc++abi`, recorded, and written
++/// into every `___objc_personality_v0` slot the report left zero - which is
++/// what a libobjc import is: data the unwinder reads, never a call target. An
++/// image's LSDA names the routine by that slot, so a slot left zero is a crash
++/// the moment an exception is raised, and an exceptions table whose personality
++/// is zero can never reach a `@catch`. Returns the number of slots written.
++pub fn publish_personality<M: machish::memory::Regions>(
++    report: &mut machish::report::LinkReport,
++    memory: &mut M,
++    flavor: crate::cxxlib::Flavor,
++) -> usize {
++    if !crate::frameworks::using_builtin() || personality().is_some() {
++        return 0;
++    }
++    let Some(addr) = personality_from_runtime(flavor) else {
++        return 0;
++    };
++    PERSONALITY.store(addr, Ordering::Release);
++    let mut bound = 0;
++    for image in &mut report.images {
++        let mut satisfied = Vec::new();
++        for (i, missing) in image.missing.iter().enumerate() {
++            if missing.symbol != "___objc_personality_v0" {
++                continue;
++            }
++            if memory.write(missing.slot_va, &addr.to_le_bytes()).is_err() {
++                continue;
++            }
++            satisfied.push(i);
++        }
++        for i in satisfied.into_iter().rev() {
++            let was = image.missing.remove(i);
++            image.bindings.push(machish::report::BindingRecord {
++                slot_va: was.slot_va,
++                stub_va: was.stub_va,
++                library: was.library,
++                symbol: was.symbol,
++                resolved: addr,
++                kind: machish::fixups::BindKind::NonLazy,
++                weak_import: was.weak_import,
++                tag: 0,
++            });
++            bound += 1;
++        }
++    }
++    bound
++}
++
++/// The address of `___gxx_personality_v0` inside the vendored `libc++abi`, if
++/// it can be read.
++pub fn personality_from_runtime(flavor: crate::cxxlib::Flavor) -> Option<u64> {
++    let bytes = flavor.libcxxabi().ok()?;
++    let exports = flavor.exports_for(&bytes).ok()?;
++    // Read as its own image would map it, at slide zero; the routine is code
++    // in that image and the address is where the guest's copy of it lands.
++    exports.get("___gxx_personality_v0").and_then(|e| e.address(0))
++}
++
++/// Publish `_OBJC_EHTYPE_id` on every image whose link left it missing.
++///
++/// The slot is read by the unwinder and never called, so writing the record's
++/// address is the whole of the binding. The record's vtable word must be the
++/// *real* `libc++abi` type_info vtable: a guest's `catch` compares it against
++/// the value in its own image, so a private copy never matches.
++pub fn publish_root_record<M: machish::memory::Regions>(
++    report: &mut machish::report::LinkReport,
++    memory: &mut M,
++    flavor: crate::cxxlib::Flavor,
++) -> usize {
++    if !crate::frameworks::using_builtin() {
++        return 0;
++    }
++    // The vtables, from the vendored runtime whether or not this link wants it.
++    let Some((no_bases, one_base)) = type_info_vtables(flavor) else {
++        // Without them a `catch` could never match, so binding the record would
++        // only move the failure. Leave the import named instead.
++        return 0;
++    };
++    if NO_BASES.load(Ordering::Acquire) == 0 {
++        NO_BASES.store(no_bases, Ordering::Release);
++        ONE_BASE.store(one_base, Ordering::Release);
++    }
++    let Some(id) = id_record() else {
++        return 0;
++    };
++    let mut bound = 0;
++    for image in &mut report.images {
++        let mut satisfied = Vec::new();
++        for (i, missing) in image.missing.iter().enumerate() {
++            let record = match missing.symbol.as_str() {
++                "_OBJC_EHTYPE_id" => id,
++                _ => continue,
++            };
++            if memory.write(missing.slot_va, &record.to_le_bytes()).is_err() {
++                continue;
++            }
++            satisfied.push((i, record));
++        }
++        for (i, record) in satisfied.iter().rev() {
++            let was = image.missing.remove(*i);
++            image.bindings.push(machish::report::BindingRecord {
++                slot_va: was.slot_va,
++                stub_va: was.stub_va,
++                library: was.library,
++                symbol: was.symbol,
++                resolved: *record,
++                kind: machish::fixups::BindKind::NonLazy,
++                weak_import: was.weak_import,
++                tag: 0,
++            });
++            bound += 1;
++        }
++    }
++    bound
++}
++
++/// The two `type_info` vtable pointers in the vendored `libc++abi`, read from
++/// its exports with the sixteen-byte vtable header skipped.
++fn type_info_vtables(flavor: crate::cxxlib::Flavor) -> Option<(u64, u64)> {
++    let bytes = flavor.libcxxabi().ok()?;
++    let exports = flavor.exports_for(&bytes).ok()?;
++    let at = |symbol: &str| {
++        exports
++            .get(symbol)
++            .and_then(|e| e.address(0))
++            .map(|a| a.wrapping_add(16))
++    };
++    Some((
++        at("__ZTVN10__cxxabiv117__class_type_infoE")?,
++        at("__ZTVN10__cxxabiv120__si_class_type_infoE")?,
++    ))
++}
++
+ /// The record `@catch (id)` names, `_OBJC_EHTYPE_id`.
+ const ID_NAME: &str = "id";
+ 
+@@ -212,6 +364,7 @@ pub fn bind<M: machish::memory::Regions>(
+     ) else {
+         return Ok(0);
+     };
++    PERSONALITY.store(personality, Ordering::Release);
+ 
+     // The libobjc entry points that are their C++ counterpart and nothing else.
+     // They are bound here rather than served as shims because a shim would be a

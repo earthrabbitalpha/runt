@@ -1,0 +1,15 @@
+diff --git a/crates/foundation/src/lib.rs b/crates/foundation/src/lib.rs
+index 610b5f0d6500ef21a0daaad7c1f37ff96a5bbd6d..e6cd1ab9024d4e65665beb627dabbf860c53acda 100644
+--- a/crates/foundation/src/lib.rs
++++ b/crates/foundation/src/lib.rs
+@@ -445,6 +445,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
+     ("_NSHTTPCookieSecure", "Secure"),
+     ("_NSHTTPCookieValue", "Value"),
+     ("_NSHTTPCookieVersion", "Version"),
++    ("_NSHTTPCookieMaximumAge", "Max-Age"),
++    // The type a browsing activity carries; nothing here continues one, but a
++    // caller that names it must find a stable value.
++    ("_NSUserActivityTypeBrowsingWeb", "NSUserActivityTypeBrowsingWeb"),
+     (
+         "_NSURLVolumeAvailableCapacityForImportantUsageKey",
+         "NSURLVolumeAvailableCapacityForImportantUsageKey",

@@ -1,0 +1,12 @@
+diff --git a/crates/appkit/src/visual_effect.rs b/crates/appkit/src/visual_effect.rs
+index 4e7d825fc3917aa0f93d20e391c63cfda5cef89d..ecfffe75bef16199a3280f7af78de056cb11ffaf 100644
+--- a/crates/appkit/src/visual_effect.rs
++++ b/crates/appkit/src/visual_effect.rs
+@@ -54,6 +54,7 @@ pub(crate) fn install() {
+         integer "state", "setState:";
+         bool "isEmphasized", "setEmphasized:";
+         retained "maskImage", "setMaskImage:";
++        double "cornerRadius", "setCornerRadius:";
+     });
+     methods!(class, {
+         "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";

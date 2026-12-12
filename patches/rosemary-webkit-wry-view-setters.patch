@@ -1,0 +1,22 @@
+diff --git a/crates/webkit/src/web_view.rs b/crates/webkit/src/web_view.rs
+index e86a6473261c89f98c34d086f180e1c4be4e553b..06e5e1b235e7903e37f3c1a88dba4e6b9ec73a82 100644
+--- a/crates/webkit/src/web_view.rs
++++ b/crates/webkit/src/web_view.rs
+@@ -2388,8 +2388,17 @@ pub fn install() {
+     crate::methods!(web_view, {
+         "loadHTMLString:baseURL:" => load_html_string, c"@32@0:8@16@24";
+         "setAllowsBackForwardNavigationGestures:" => ignored_flag, c"v20@0:8c16";
++        "setAllowsLinkPreview:" => ignored_flag, c"v20@0:8c16";
++        "setAllowsMagnification:" => ignored_flag, c"v20@0:8c16";
++        "setAllowsContentJavaScript:" => ignored_flag, c"v20@0:8c16";
++        "setInspectable:" => ignored_flag, c"v20@0:8c16";
++        "setOpaque:" => ignored_flag, c"v20@0:8c16";
++        "setWantsLayer:" => ignored_flag, c"v20@0:8c16";
+         "setCustomUserAgent:" => ignored_object, c"v24@0:8@16";
++        "setUnderPageBackgroundColor:" => ignored_object, c"v24@0:8@16";
++        "setBackgroundColor:" => ignored_object, c"v24@0:8@16";
+         "setPageZoom:" => ignored_double, c"v24@0:8d16";
++        "setMagnification:" => ignored_double, c"v24@0:8d16";
+         "acceptsFirstMouse:" => accepts_first_mouse, c"c24@0:8@16";
+         "initWithFrame:configuration:" => init_with_frame_configuration, c"@56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+         "initWithFrame:" => init_with_frame, c"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";

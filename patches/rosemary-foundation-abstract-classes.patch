@@ -1,0 +1,67 @@
+diff --git a/crates/foundation/src/lib.rs b/crates/foundation/src/lib.rs
+index e6cd1ab9024d4e65665beb627dabbf860c53acda..4a95bcda912205162c36a24fa665bdfa25a6643e 100644
+--- a/crates/foundation/src/lib.rs
++++ b/crates/foundation/src/lib.rs
+@@ -206,6 +206,12 @@ unsafe fn send_scalar<T>(receiver: objc::object::Id, name: &str) -> Option<T> {
+     Some(unsafe { f(receiver, sel) })
+ }
+ 
++/// Classes that exist so a guest can bind them and subclass them, with no
++/// behaviour of their own. Apple Events and a notification centre are absent on
++/// this host; the objects answer messages that go nowhere rather than refusing
++/// the guest's whole subclass.
++const ABSTRACT_CLASSES: &[&str] = &["NSAppleScript", "NSUserNotification", "NSUserNotificationCenter"];
++
+ /// The class objects this crate publishes as *data*, Mach-O spelling included.
+ ///
+ /// A guest's `[NSMutableArray array]` binds `_OBJC_CLASS_$_NSMutableArray` and
+@@ -217,6 +223,7 @@ pub fn class_data() -> Vec<(String, u64)> {
+         .iter()
+         .chain(constant::CLASSES)
+         .chain(urlsession::CLASSES)
++        .chain(ABSTRACT_CLASSES)
+         .copied()
+     {
+         let Some(class) = std::ffi::CString::new(name)
+@@ -248,7 +255,17 @@ pub fn class_data() -> Vec<(String, u64)> {
+ /// Only classes a guest in this tree has been seen to subclass. AppKit's -
+ /// `NSView`, `NSWindow`, `NSApplication` - belong to AppKit and arrive with it.
+ fn declare_abstract() {
+-    for name in [c"NSFormatter", c"NSLock", c"NSRecursiveLock"] {
++    // `NSAppleScript` and the user-notification classes are declared but do
++    // nothing: a host without Apple Events or a notification centre answers
++    // a run that has nowhere to go, rather than refusing the guest's subclass.
++    for name in [
++        c"NSFormatter",
++        c"NSLock",
++        c"NSRecursiveLock",
++        c"NSAppleScript",
++        c"NSUserNotification",
++        c"NSUserNotificationCenter",
++    ] {
+         corefoundation::base::abstract_class(name, None);
+     }
+ }
+@@ -332,6 +349,12 @@ pub const CLASSES: &[&str] = &[
+ ///
+ /// A key global is a **variable** holding an `NSString *`, not the string, so
+ /// each goes through a cell - see `corefoundation::base::global_cell`.
++/// Sound names a user notification may ask for.
++const NOTIFICATION_SOUND_KEYS: &[(&str, &str)] = &[(
++    "_NSUserNotificationDefaultSoundName",
++    "NSUserNotificationDefaultSoundName",
++)];
++
+ pub fn data_symbols() -> Vec<(String, u64)> {
+     let mut out = class_data();
+     for table in [
+@@ -340,6 +363,9 @@ pub fn data_symbols() -> Vec<(String, u64)> {
+         kvo::KEYS,
+         decimal::KEYS,
+         proxy::KEYS,
++        // The notification the user-notification centre would post. Nothing
++        // posts it here, but a guest that reads the global finds a name.
++        NOTIFICATION_SOUND_KEYS,
+         STRING_GLOBALS,
+     ] {
+         out.extend(corefoundation::base::string_globals(table));

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "runt-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Runt graphical front end (GTK4/libadwaita)"
+
+[[bin]]
+name = "runt"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+runt-core = { path = "../runt-core" }
+serde.workspace = true
+serde_json.workspace = true
+gtk4 = { version = "0.11", features = ["v4_16"] }
+gtk4-layer-shell = "0.9"
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }

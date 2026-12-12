@@ -1,0 +1,32 @@
+diff --git a/crates/appkit/src/application.rs b/crates/appkit/src/application.rs
+index 6a903e5cc07c7669ab69024a2e76f11e91e299fb..2fee55ad8eb1edd90f764999ec86bd859f456ac1 100644
+--- a/crates/appkit/src/application.rs
++++ b/crates/appkit/src/application.rs
+@@ -851,6 +851,17 @@ pub(crate) fn check_last_window_closed() {
+ /// window to bring forward.
+ unsafe extern "C" fn activate(_receiver: Id, _sel: Sel, _flag: u8) {}
+ 
++/// `-activate` and `-deactivate`, the modern no-argument calls TAO sends.
++/// There is no competing application to come forward over, so they are
++/// accepted and have nothing to do.
++unsafe extern "C" fn activate_application(_receiver: Id, _sel: Sel) {}
++unsafe extern "C" fn deactivate_application(_receiver: Id, _sel: Sel) {}
++
++/// `-isHidden`: this runtime never hides the application as a whole.
++unsafe extern "C" fn is_hidden(_receiver: Id, _sel: Sel) -> u8 {
++    0
++}
++
+ /// `NSApplicationActivationPolicy`.
+ mod activation_policy {
+     pub const REGULAR: isize = 0;
+@@ -1417,6 +1428,9 @@ pub(crate) fn install() {
+         "terminate:" => terminate, c"v24@0:8@16";
+         "replyToApplicationShouldTerminate:" => reply_to_application_should_terminate, c"v20@0:8c16";
+         "activateIgnoringOtherApps:" => activate, c"v20@0:8c16";
++        "activate" => activate_application, c"v16@0:8";
++        "deactivate" => deactivate_application, c"v16@0:8";
++        "isHidden" => is_hidden, c"c16@0:8";
+         "setActivationPolicy:" => set_activation_policy, c"c24@0:8q16";
+         "activationPolicy" => activation_policy_of, c"q16@0:8";
+         "currentSystemPresentationOptions" => presentation_options, c"Q16@0:8";

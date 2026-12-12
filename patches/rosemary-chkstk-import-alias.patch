@@ -1,0 +1,59 @@
+diff --git a/crates/darwin/src/stackprobe.rs b/crates/darwin/src/stackprobe.rs
+index 728b580..6ee5577 100644
+--- a/crates/darwin/src/stackprobe.rs
++++ b/crates/darwin/src/stackprobe.rs
+@@ -50,6 +50,9 @@ unsafe extern "C" fn chkstk() {
+ exports::exports! {
+     functions {
+         "__chkstk_darwin" => chkstk,
++        // Some Clang/LLVM builds emit an extra leading underscore in the
++        // Mach-O import name for this compiler helper.
++        "___chkstk_darwin" => chkstk,
+     }
+ }
+ 
+diff --git a/crates/rosemary/src/abi/table.rs b/crates/rosemary/src/abi/table.rs
+index 60df02a..0c33205 100644
+--- a/crates/rosemary/src/abi/table.rs
++++ b/crates/rosemary/src/abi/table.rs
+@@ -1724,6 +1724,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
+     // Clang's stack-clash probe. It has no arguments and no result; it only
+     // touches the guest stack before the function's body continues.
+     sig!("___chkstk_darwin", V),
++    // Compatibility spelling emitted by some Clang/LLVM-built dylibs.
++    sig!("____chkstk_darwin", V),
+     //
+     // The `_l` family and the wide-character calls libc++ reaches on the same
+     // paths, scattered through this table by name.
+diff --git a/crates/rosemary/src/shims/stackprobe.rs b/crates/rosemary/src/shims/stackprobe.rs
+index e909ea1..4d834ad 100644
+--- a/crates/rosemary/src/shims/stackprobe.rs
++++ b/crates/rosemary/src/shims/stackprobe.rs
+@@ -37,7 +37,11 @@ fn probe_at(symbol: &str, rsp: u64, distance: u64, mem: &mut dyn GuestMemory) ->
+ pub type Shim = crate::shims::Shim;
+ 
+ pub fn shim_for(name: &str) -> Option<Shim> {
+-    (name == "___chkstk_darwin").then_some(bind!("___chkstk_darwin" => chkstk))
++    match name {
++        "___chkstk_darwin" => Some(bind!("___chkstk_darwin" => chkstk)),
++        "____chkstk_darwin" => Some(bind!("____chkstk_darwin" => chkstk)),
++        _ => None,
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -64,6 +68,14 @@ mod tests {
+     #[test]
+     fn preserves_the_size_in_rax_and_claims_the_macho_spelling() {
+         assert!(shim_for("___chkstk_darwin").is_some());
++        assert!(shim_for("____chkstk_darwin").is_some());
++        let exported = (darwin::stackprobe::MODULE.names)();
++        assert!(exported.contains(&"__chkstk_darwin"));
++        assert!(exported.contains(&"___chkstk_darwin"));
++        assert!(matches!(
++            crate::abi::table::lookup(0, "____chkstk_darwin"),
++            crate::abi::table::Lookup::Known(_)
++        ));
+         let mut ctx = RegisterContext::new();
+         ctx.rax = 8192;
+         ctx.rsp = 0x20_000;

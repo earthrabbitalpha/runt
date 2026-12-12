@@ -1,0 +1,347 @@
+diff --git a/crates/darwin/src/fcntl.rs b/crates/darwin/src/fcntl.rs
+index 0ca8b116c446fa92fcb21ea325aa1c0d3198e05b..6c7e7efca967a6ceaf84abd53355eecd43d0b07b 100644
+--- a/crates/darwin/src/fcntl.rs
++++ b/crates/darwin/src/fcntl.rs
+@@ -25,6 +25,8 @@ pub mod cmd {
+     pub const F_THAW_FS: i32 = 54;
+     pub const F_GLOBAL_NOCACHE: i32 = 55;
+     pub const F_DUPFD_CLOEXEC: i32 = 67;
++    pub const F_SETNOSIGPIPE: i32 = 73;
++    pub const F_GETNOSIGPIPE: i32 = 74;
+ }
+ 
+ pub fn takes_third_argument(cmd: i32) -> bool {
+@@ -358,6 +360,12 @@ pub mod entry {
+             // SAFETY: `F_PREALLOCATE` defines its third argument as `fstore_t *`.
+             return unsafe { preallocate(fd, arg as *mut Fstore) };
+         }
++        if command == cmd::F_SETNOSIGPIPE {
++            return crate::net::sockopt::set_nosigpipe_flag(fd, arg != 0);
++        }
++        if command == cmd::F_GETNOSIGPIPE {
++            return crate::net::sockopt::get_nosigpipe_flag(fd);
++        }
+         let Some(host_command) = to_host(command) else {
+             crate::errno::set(libc::EINVAL);
+             return -1;
+@@ -836,6 +844,36 @@ mod tests {
+         crate::net::sockopt::forget(copied);
+     }
+ 
++    #[test]
++    #[cfg(not(target_os = "macos"))]
++    fn f_setnosigpipe_marks_a_pipe_and_its_write_fails_without_a_signal() {
++        let mut ends = [0 as libc::c_int; 2];
++        // SAFETY: a two-element array, which is what `pipe` fills.
++        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
++        let (read_end, write_end) = (ends[0], ends[1]);
++        // SAFETY: descriptors this test owns.
++        unsafe { libc::close(read_end) };
++
++        // SAFETY: a live descriptor and the scalar `1` Darwin's command takes.
++        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_SETNOSIGPIPE, 1) }, 0);
++        // SAFETY: a live descriptor; the getter takes no third argument.
++        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_GETNOSIGPIPE, 0) }, 1);
++
++        let byte = b'x';
++        // SAFETY: one readable byte and the descriptor is open.
++        let wrote = unsafe { crate::net::socket::write(write_end, (&raw const byte).cast(), 1) };
++        let error = crate::errno::get();
++        assert_eq!((wrote, error), (-1, libc::EPIPE), "no SIGPIPE was raised");
++
++        // SAFETY: a live descriptor and the scalar `0` Darwin's command takes.
++        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_SETNOSIGPIPE, 0) }, 0);
++        // SAFETY: a live descriptor; the getter takes no third argument.
++        assert_eq!(unsafe { entry::fcntl(write_end, cmd::F_GETNOSIGPIPE, 0) }, 0);
++        // SAFETY: a descriptor this test owns.
++        unsafe { libc::close(write_end) };
++        crate::net::sockopt::forget(write_end);
++    }
++
+     #[test]
+     fn the_commands_that_take_no_third_argument_are_darwin_s() {
+         assert!(!takes_third_argument(cmd::F_GETFD));
+diff --git a/crates/darwin/src/net/socket.rs b/crates/darwin/src/net/socket.rs
+index 192653902bca7c6ca9faaeee341e116d50664cba..c273b2fc3807a18256bc2a17db34f497757e5420 100644
+--- a/crates/darwin/src/net/socket.rs
++++ b/crates/darwin/src/net/socket.rs
+@@ -708,6 +708,11 @@ pub(crate) unsafe extern "C" fn write(fd: i32, buf: *const c_void, len: usize) -
+         super::sockopt::forget(fd);
+         crate::errno::set(previous_errno);
+     }
++    if super::sockopt::pipe_suppresses_sigpipe(fd) {
++        // A pipe cannot take `MSG_NOSIGNAL`; hold `SIGPIPE` off around the
++        // write instead.
++        return super::sockopt::without_sigpipe(|| unsafe { libc::write(fd, buf, len) });
++    }
+     // SAFETY: the caller's buffer.
+     unsafe { libc::write(fd, buf, len) }
+ }
+@@ -742,6 +747,9 @@ unsafe extern "C" fn writev(fd: i32, iov: *const libc::iovec, iovcnt: i32) -> is
+         super::sockopt::forget(fd);
+         crate::errno::set(previous_errno);
+     }
++    if super::sockopt::pipe_suppresses_sigpipe(fd) {
++        return super::sockopt::without_sigpipe(|| unsafe { libc::writev(fd, iov, iovcnt) });
++    }
+     // SAFETY: the caller's iovecs, whose layout is the same on both platforms.
+     unsafe { libc::writev(fd, iov, iovcnt) }
+ }
+diff --git a/crates/darwin/src/net/sockopt.rs b/crates/darwin/src/net/sockopt.rs
+index 780849d132e1af01631b6b86c6e24fff4b2c304a..acb54d3d77ee4d09f23856a3d29552c9c0c3ccb7 100644
+--- a/crates/darwin/src/net/sockopt.rs
++++ b/crates/darwin/src/net/sockopt.rs
+@@ -406,11 +406,17 @@ unsafe fn queued_bytes(fd: i32, name: i32, value: *mut c_void, len: *mut u32) ->
+     0
+ }
+ 
+-/// The descriptors `SO_NOSIGPIPE` is set on.
++/// The descriptors `SO_NOSIGPIPE`, or Darwin's `F_SETNOSIGPIPE`, is set on.
++///
++/// The two are the same flag on Darwin: the socket option records
++/// `SO_NOSIGPIPE`, `fcntl` records `F_NOSIGPIPE` on the fileglob, and both
++/// stop a write from raising `SIGPIPE`. `F_SETNOSIGPIPE` is not restricted to
++/// sockets - the pipe `curl` makes for its select interrupt is the case that
++/// brought this here.
+ ///
+ /// `close` clears entries eagerly and descriptor duplication copies or replaces
+ /// them. `write` and `writev` still discard an entry when a file-type probe, or
+-/// a raced `send`, proves its descriptor is no longer a socket.
++/// a raced `send`, proves its descriptor has been replaced.
+ static SUPPRESSED: std::sync::RwLock<Option<std::collections::HashSet<i32>>> =
+     std::sync::RwLock::new(None);
+ 
+@@ -434,20 +440,35 @@ fn suppressed_contains(fd: i32) -> bool {
+     guard.as_ref().is_some_and(|held| held.contains(&fd))
+ }
+ 
+-/// Whether any descriptor at all was given `SO_NOSIGPIPE`.
+-pub fn any_suppress_sigpipe() -> bool {
+-    SUPPRESSED_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
++/// What a suppressed descriptor names, so a write knows where the flag can go.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum SigpipeKind {
++    /// A socket: `MSG_NOSIGNAL` says the same thing per send.
++    Socket,
++    /// A pipe: `SIGPIPE` has to be held off around the write itself.
++    Pipe,
++    /// Anything else, which cannot raise `SIGPIPE` on a write anyway.
++    Other,
+ }
+ 
+-/// Whether `fd` was given `SO_NOSIGPIPE`, still names that socket, and so wants
+-/// `MSG_NOSIGNAL`.
++fn kind_of(status: &libc::stat) -> SigpipeKind {
++    match status.st_mode & libc::S_IFMT {
++        libc::S_IFSOCK => SigpipeKind::Socket,
++        libc::S_IFIFO => SigpipeKind::Pipe,
++        _ => SigpipeKind::Other,
++    }
++}
++
++/// The kind of a descriptor given either no-pipe option, if it still names a
++/// live descriptor.
+ ///
+ /// Membership alone is insufficient because descriptor replacement can race a
+-/// write. The file type reported by `fstat` distinguishes a live socket from a
+-/// reused non-socket. This check is only made for a number present in the set.
+-pub fn suppresses_sigpipe(fd: i32) -> bool {
++/// write. The file type reported by `fstat` distinguishes a live socket or pipe
++/// from a number a passed-through operation reused. This check is only made for
++/// a number present in the set.
++pub fn sigpipe_kind(fd: i32) -> Option<SigpipeKind> {
+     if !any_suppress_sigpipe() || !suppressed_contains(fd) {
+-        return false;
++        return None;
+     }
+ 
+     // This probe is invisible to the caller, including when it discovers a
+@@ -456,23 +477,132 @@ pub fn suppresses_sigpipe(fd: i32) -> bool {
+     // SAFETY: zero is a valid initial representation for the host's `stat`,
+     // and the call receives a writable object of exactly that type.
+     let mut status: libc::stat = unsafe { core::mem::zeroed() };
+-    let rc = unsafe { libc::fstat(fd, &raw mut status) };
+-    let is_socket = rc == 0 && status.st_mode & libc::S_IFMT == libc::S_IFSOCK;
+-    if !is_socket {
++    if unsafe { libc::fstat(fd, &raw mut status) } < 0 {
+         forget(fd);
++        return None;
+     }
+-    is_socket
++    Some(kind_of(&status))
++}
++
++/// Whether any descriptor at all was given `SO_NOSIGPIPE`.
++pub fn any_suppress_sigpipe() -> bool {
++    SUPPRESSED_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
++}
++
++/// Whether `fd` was given `SO_NOSIGPIPE`, still names that socket, and so wants
++/// `MSG_NOSIGNAL`.
++pub fn suppresses_sigpipe(fd: i32) -> bool {
++    sigpipe_kind(fd) == Some(SigpipeKind::Socket)
++}
++
++/// Whether `fd` was given `F_SETNOSIGPIPE` and names a pipe, whose writes need
++/// `SIGPIPE` held off rather than `MSG_NOSIGNAL`.
++pub fn pipe_suppresses_sigpipe(fd: i32) -> bool {
++    sigpipe_kind(fd) == Some(SigpipeKind::Pipe)
++}
++
++/// Record `wanted` for `fd`, as `F_SETNOSIGPIPE` and `SO_NOSIGPIPE` both do.
++///
++/// Returns `-1` with `errno` set for a descriptor this host cannot name.
++pub fn set_nosigpipe_flag(fd: i32, wanted: bool) -> i32 {
++    // SAFETY: zero is a valid initial representation for the host's `stat`,
++    // and the call receives a writable object of exactly that type.
++    let mut status: libc::stat = unsafe { core::mem::zeroed() };
++    if unsafe { libc::fstat(fd, &raw mut status) } < 0 {
++        return -1;
++    }
++    if let Some(option) = host::NOSIGPIPE_SOCKOPT {
++        // A host with no `MSG_NOSIGNAL` is told on the socket itself. A pipe
++        // has no such option, and needs no equivalent there either: the write
++        // path below holds `SIGPIPE` off itself.
++        if kind_of(&status) == SigpipeKind::Socket {
++            let on = wanted as i32;
++            // SAFETY: an `int` this function owns, with its own size.
++            let rc = unsafe {
++                libc::setsockopt(fd, libc::SOL_SOCKET, option, (&raw const on).cast(), 4)
++            };
++            if rc < 0 {
++                return -1;
++            }
++        }
++    }
++    with_suppressed_mut(|held| match wanted {
++        true => held.insert(fd),
++        false => held.remove(&fd),
++    });
++    0
++}
++
++/// `F_GETNOSIGPIPE`: 1 or 0, or `-1` with `errno` set for a bad descriptor.
++///
++/// Darwin returns this value directly rather than through a pointer, unlike
++/// most of `fcntl`'s getters.
++pub fn get_nosigpipe_flag(fd: i32) -> i32 {
++    // SAFETY: zero is a valid initial representation for the host's `stat`,
++    // and the call receives a writable object of exactly that type.
++    let mut status: libc::stat = unsafe { core::mem::zeroed() };
++    if unsafe { libc::fstat(fd, &raw mut status) } < 0 {
++        return -1;
++    }
++    sigpipe_kind(fd).is_some() as i32
++}
++
++/// Run a write on a pipe with `F_NOSIGPIPE`, keeping the host from raising
++/// `SIGPIPE`.
++///
++/// Linux has no per-descriptor equivalent of Darwin's `FG_NOSIGPIPE`. Blocking
++/// `SIGPIPE` for the duration and consuming the signal the failed write raised
++/// is the equivalent: a caller that did not have it blocked still sees `EPIPE`
++/// and no signal, and a caller that did have it blocked keeps any signal that
++/// was already pending.
++pub fn without_sigpipe(write: impl FnOnce() -> isize) -> isize {
++    // SAFETY: the sets are plain bitsets this function owns.
++    let mut set: libc::sigset_t = unsafe { core::mem::zeroed() };
++    let mut old: libc::sigset_t = unsafe { core::mem::zeroed() };
++    unsafe {
++        libc::sigemptyset(&raw mut set);
++        libc::sigaddset(&raw mut set, libc::SIGPIPE);
++    }
++    if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut old) } != 0 {
++        return write();
++    }
++    let was_blocked = unsafe { libc::sigismember(&raw const old, libc::SIGPIPE) } == 1;
++    let mut pending: libc::sigset_t = unsafe { core::mem::zeroed() };
++    let had_pending = unsafe { libc::sigpending(&raw mut pending) } == 0
++        && unsafe { libc::sigismember(&raw const pending, libc::SIGPIPE) } == 1;
++
++    let rc = write();
++    let saved_errno = crate::errno::get();
++    if rc < 0 && saved_errno == libc::EPIPE && !was_blocked && !had_pending {
++        // Consume the signal this write raised, leaving one that was already
++        // pending before the call alone.
++        let mut after: libc::sigset_t = unsafe { core::mem::zeroed() };
++        if unsafe { libc::sigpending(&raw mut after) } == 0
++            && unsafe { libc::sigismember(&raw const after, libc::SIGPIPE) } == 1
++        {
++            let timeout = libc::timespec {
++                tv_sec: 0,
++                tv_nsec: 0,
++            };
++            // SAFETY: the set this function built and a zero timeout.
++            unsafe { libc::sigtimedwait(&raw const set, core::ptr::null_mut(), &raw const timeout) };
++        }
++    }
++    // SAFETY: the mask this function saved above.
++    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, core::ptr::null_mut()) };
++    crate::errno::set(saved_errno);
++    rc
+ }
+ 
+ /// Give a successfully duplicated descriptor the source's suppression state.
+ ///
+-/// Darwin stores `SO_NOSIGPIPE` on the socket, so every descriptor referring
+-/// to it observes the same value. The host has no option to inherit for us.
++/// Darwin stores the flag on the fileglob, so every descriptor referring to it
++/// observes the same value. The host has no option to inherit for us.
+ pub fn inherit_sigpipe_suppression(from: i32, to: i32) {
+     if from == to || to < 0 {
+         return;
+     }
+-    let suppressed = suppresses_sigpipe(from);
++    let suppressed = sigpipe_kind(from).is_some();
+     if suppressed || any_suppress_sigpipe() {
+         with_suppressed_mut(|held| match suppressed {
+             true => held.insert(to),
+@@ -481,7 +611,7 @@ pub fn inherit_sigpipe_suppression(from: i32, to: i32) {
+     }
+ }
+ 
+-/// Forget any option set on `fd`, because it no longer names that socket.
++/// Forget any option set on `fd`, because it no longer names that descriptor.
+ pub fn forget(fd: i32) {
+     if fd >= 0 && any_suppress_sigpipe() {
+         with_suppressed_mut(|held| held.remove(&fd));
+@@ -498,21 +628,7 @@ unsafe fn set_nosigpipe(fd: i32, value: *const c_void, len: u32) -> i32 {
+     }
+     // SAFETY: at least an `int` of the caller's, just checked.
+     let wanted = unsafe { value.cast::<i32>().read_unaligned() } != 0;
+-    if let Some(option) = host::NOSIGPIPE_SOCKOPT {
+-        // A host with no `MSG_NOSIGNAL` is told on the socket itself.
+-        let on = wanted as i32;
+-        // SAFETY: an `int` this function owns, with its own size.
+-        let rc =
+-            unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, option, (&raw const on).cast(), 4) };
+-        if rc < 0 {
+-            return -1;
+-        }
+-    }
+-    with_suppressed_mut(|held| match wanted {
+-        true => held.insert(fd),
+-        false => held.remove(&fd),
+-    });
+-    0
++    set_nosigpipe_flag(fd, wanted)
+ }
+ 
+ /// # Safety
+@@ -528,11 +644,13 @@ unsafe fn get_nosigpipe(fd: i32, value: *mut c_void, len: *mut u32) -> i32 {
+         crate::errno::set(libc::EINVAL);
+         return -1;
+     }
++    let enabled = get_nosigpipe_flag(fd);
++    if enabled < 0 {
++        return -1;
++    }
+     // SAFETY: at least an `int` of the caller's, just checked.
+     unsafe {
+-        value
+-            .cast::<i32>()
+-            .write_unaligned(suppresses_sigpipe(fd) as i32);
++        value.cast::<i32>().write_unaligned(enabled);
+         len.write(core::mem::size_of::<i32>() as u32);
+     }
+     0

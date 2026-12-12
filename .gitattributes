@@ -1,0 +1,3 @@
+# Patch files contain context lines that must start with a space, so Git's
+# whitespace checker would report every blank context line as trailing space.
+patches/*.patch -whitespace

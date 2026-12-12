@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install build tools (Rust, mold, sccache)
+        run: |
+          if command -v sudo >/dev/null 2>&1; then
+              SUDO=sudo
+          else
+              SUDO=
+          fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y make build-essential shellcheck mold sccache curl pkg-config libgtk-4-dev libadwaita-1-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --component rustfmt,clippy
+          # scripts/fast-build.sh uses mold + sccache when present and
+          # falls back to a plain build otherwise, so CI stays green
+          # either way. (Cranelift dev backend: removed — it crashes
+          # epaint's font rasteriser at runtime; see .cargo/config.toml.)
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Format
+        run: make fmt-check
+
+      - name: Vet
+        run: make vet
+
+      - name: Test
+        run: make test
+
+      - name: Build
+        run: make build
+
+      - name: Shell syntax
+        run: bash -n install.sh scripts/fast-build.sh
+
+      - name: Shell lint
+        run: shellcheck install.sh scripts/fast-build.sh
+
+      - name: Release build and checksums
+        run: make dist
+
+      - name: Verify checksums
+        run: cd dist && sha256sum -c SHA256SUMS
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        run: curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | sh -s -- install --yes
+
+      - name: Build package
+        run: nix --extra-experimental-features 'nix-command flakes' build .#default --out-link result-runt --print-build-logs
+
+      - name: Smoke test
+        # Runt is a GUI binary with no headless mode; verify the artifact.
+        run: |
+          test -x ./result-runt/bin/runt
+          file ./result-runt/bin/runt
+
+      - name: Flake check
+        run: nix --extra-experimental-features 'nix-command flakes' flake check --print-build-logs
+
+      - name: Test in the dev shell
+        run: nix --extra-experimental-features 'nix-command flakes' develop --command ./scripts/fast-build.sh test --workspace

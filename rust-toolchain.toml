@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stable is sufficient: the Cranelift dev backend was removed after it
+# panicked at runtime on AVX intrinsics in epaint's font rasteriser
+# (see the note in .cargo/config.toml). rustup users get a pinned,
+# reproducible toolchain; Nix users build with the nixpkgs rustc and
+# can ignore this file.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

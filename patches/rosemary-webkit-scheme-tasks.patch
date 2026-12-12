@@ -1,0 +1,579 @@
+diff --git a/crates/webkit/src/engine.rs b/crates/webkit/src/engine.rs
+index 7b97e5ff91f4dc00bcb4581cc12b0e6fea24c14f..2918c9ffbcf02871981c191890deaa355d2fa76d 100644
+--- a/crates/webkit/src/engine.rs
++++ b/crates/webkit/src/engine.rs
+@@ -208,6 +208,10 @@ thread_local! {
+     static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+ }
+ 
++/// Work queued from a thread other than the one GTK runs on.
++static EXTERNAL: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>> =
++    std::sync::Mutex::new(Vec::new());
++
+ /// Run `work` at the next turn of the pump.
+ ///
+ /// For a completion handler WebKit calls asynchronously: calling one before
+@@ -217,6 +221,25 @@ pub fn defer(work: impl FnOnce() + 'static) {
+     DEFERRED.with(|deferred| deferred.borrow_mut().push(Box::new(work)));
+ }
+ 
++/// Run `work` at the next turn of the pump, from any thread.
++///
++/// A guest's scheme handler may answer on a worker thread; the GTK request it
++/// finishes belongs to the thread WebKitGTK runs on.
++pub fn defer_from_thread(work: impl FnOnce() + Send + 'static) {
++    EXTERNAL
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push(Box::new(work));
++}
++
++/// Whether this call is on the thread WebKitGTK runs on.
++pub fn on_thread() -> bool {
++    ENGINE
++        .get()
++        .and_then(|engine| engine.as_ref().ok())
++        .is_some_and(|engine| engine.thread == darwin::pthread::id())
++}
++
+ fn pump() {
+     let Some(engine) = running() else {
+         return;
+@@ -234,6 +257,14 @@ fn pump() {
+     for item in work {
+         item();
+     }
++    let external: Vec<_> = EXTERNAL
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .drain(..)
++        .collect();
++    for item in external {
++        item();
++    }
+     crate::web_view::tick(engine);
+     restore_guest_gl(engine.api);
+     objc::arc::pool_pop(pool);
+diff --git a/crates/webkit/src/gtk.rs b/crates/webkit/src/gtk.rs
+index 297263d8bd483c5892ab1b3f3a439b9084bf329a..c81edea17436bc2440bc92d8a2d6b0bff2f8cc5e 100644
+--- a/crates/webkit/src/gtk.rs
++++ b/crates/webkit/src/gtk.rs
+@@ -82,6 +82,8 @@ api! {
+     g_signal_connect_data: fn(Ptr, *const c_char, Ptr, Ptr, Ptr, c_int) -> u64;
+     g_signal_handlers_disconnect_matched: fn(Ptr, c_int, u32, u32, Ptr, Ptr, Ptr) -> u32;
+     g_error_free: fn(*mut GError);
++    g_error_new_literal: fn(u32, c_int, *const c_char) -> *mut GError;
++    g_quark_from_static_string: fn(*const c_char) -> u32;
+     g_quark_to_string: fn(u32) -> *const c_char;
+     g_free: fn(Ptr);
+     g_list_free: fn(*mut GList);
+@@ -118,6 +120,7 @@ api! {
+     webkit_uri_scheme_request_get_uri: fn(Ptr) -> *const c_char;
+     webkit_uri_scheme_request_get_web_view: fn(Ptr) -> Ptr;
+     webkit_uri_scheme_request_finish: fn(Ptr, Ptr, i64, *const c_char);
++    webkit_uri_scheme_request_finish_error: fn(Ptr, *mut GError);
+     g_bytes_new: fn(*const c_void, usize) -> Ptr;
+     g_bytes_unref: fn(Ptr);
+     g_memory_input_stream_new_from_bytes: fn(Ptr) -> Ptr;
+diff --git a/crates/webkit/src/web_view.rs b/crates/webkit/src/web_view.rs
+index fb908c7c63b7109c1482e5445e08cd2aa35b5a6c..6606fa2f7123b15e950b3a80c003c0ad76bb5b5e 100644
+--- a/crates/webkit/src/web_view.rs
++++ b/crates/webkit/src/web_view.rs
+@@ -1204,6 +1204,7 @@ fn forget(object: Id) {
+     }) else {
+         return;
+     };
++    forget_scheme_tasks(object);
+     appkit::backing::remove_overlay(object);
+     if view.gtk != 0
+         && let Some(engine) = engine::get()
+@@ -1554,8 +1555,26 @@ unsafe extern "C" fn load_request(receiver: Id, _sel: Sel, request: Id) -> Id {
+         }
+         let navigation = start_navigation(receiver);
+         let url = gtk::c_string(&url);
+-        // SAFETY: the view's widget and a string it copies.
+-        unsafe { (engine.api.webkit_web_view_load_uri)(gtk, url.as_ptr()) };
++        // SAFETY: the view's widget and a string the request copies.
++        unsafe {
++            let request = (engine.api.webkit_uri_request_new)(url.as_ptr());
++            if !request.is_null() {
++                let fields = (engine.api.webkit_uri_request_get_http_headers)(request);
++                if !fields.is_null() {
++                    for (name, value) in &headers {
++                        let name = gtk::c_string(name);
++                        let value = gtk::c_string(value);
++                        (engine.api.soup_message_headers_replace)(
++                            fields,
++                            name.as_ptr(),
++                            value.as_ptr(),
++                        );
++                    }
++                }
++                (engine.api.webkit_web_view_load_request)(gtk, request);
++                (engine.api.g_object_unref)(request);
++            }
++        }
+         return navigation;
+     }
+     // SAFETY: the view's widget and a scheme handler, when one was registered.
+@@ -1640,45 +1659,50 @@ unsafe fn serve_custom_scheme(receiver: Id, url: &str) -> bool {
+     if matches!(scheme, "file" | "http" | "https" | "about" | "data") {
+         return false;
+     }
+-    let Some((engine, gtk)) = gtk_of(receiver) else {
+-        return false;
+-    };
+-    let Some((body, _mime)) = scheme_answer(receiver, url) else {
++    let Some((engine, _gtk)) = gtk_of(receiver) else {
+         return false;
+     };
+-    if engine::tracing() {
+-        let head = &body[..body.len().min(64)];
+-        eprintln!(
+-            "rosemary: webkit: scheme {scheme} answered {} bytes, head {head:?}",
+-            body.len()
+-        );
+-    }
+-    let html = gtk::c_string(&String::from_utf8_lossy(&body));
+-    let base = gtk::c_string(&servable_base(url));
+-    // SAFETY: the view's widget and two strings it copies.
+-    unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
+-    true
++    // No GTK request here: the answer is loaded into the view instead, now or
++    // when the handler finishes.
++    start_scheme_task(engine, receiver, url, std::ptr::null_mut())
+ }
+ 
+ /// The `WKURLSchemeTask` objects made for the loads in flight.
+ ///
+ /// WebKit's task is an opaque object the handler answers; this runtime keeps
+-/// the answer beside the object, keyed by address.
++/// the answer beside the object, keyed by address. The record also holds the
++/// `WebKitURISchemeRequest` it will finish, referenced, because a handler may
++/// answer from a later turn of the main loop.
+ static SCHEME_TASKS: std::sync::Mutex<Vec<(usize, SchemeTask)>> = std::sync::Mutex::new(Vec::new());
+ 
+ /// What a handler answered a task with.
+-#[derive(Default, Clone)]
++#[derive(Default)]
+ struct SchemeTask {
+-    /// The bytes as first captured. See [`SchemeTask::kept`] for why a second
+-    /// copy exists.
++    /// The bytes as the handler sends them.
+     body: Option<Vec<u8>>,
+-    /// The bytes actually served: a copy made a moment later, in an
+-    /// allocation the guest's request teardown has not been seen to touch.
+-    kept: &'static [u8],
++    /// The bytes served to GTK: a copy taken once the handler has finished.
++    /// See [`keep_scheme_body`] for why the copy is taken there.
++    kept: Option<Box<[u8]>>,
+     status: Option<i64>,
+     mime: Option<String>,
+-    /// The `NSURLRequest` the task was made for, retained.
++    /// The `NSURLRequest` the task was made for, retained. Released by
++    /// [`Drop`].
+     request: usize,
++    /// The `WebKitURISchemeRequest`, referenced until the answer is finished.
++    gtk: usize,
++    /// The web view the task was made by, so a view going away drops its tasks.
++    view: usize,
++    /// The URL asked for, for the content type when the handler gives none.
++    url: String,
++}
++
++impl Drop for SchemeTask {
++    fn drop(&mut self) {
++        if self.request != 0 {
++            // A request this record retained in `scheme_task`.
++            objc::arc::release(self.request as Id);
++        }
++    }
+ }
+ 
+ /// The class of the opaque task objects.
+@@ -1693,7 +1717,7 @@ fn scheme_task_class() -> &'static Class {
+ }
+ 
+ /// A task for `url`, registered so the handler's answers can find it.
+-fn scheme_task(url: &str) -> Id {
++fn scheme_task(engine: &Engine, url: &str, gtk_request: Ptr, view: Id) -> Id {
+     let class = scheme_task_class();
+     let task = objc::object::create_instance(class, 0);
+     // The task's `-request` is the one that was asked for, so a handler that
+@@ -1713,28 +1737,45 @@ fn scheme_task(url: &str) -> Id {
+         )
+     };
+     let request = objc::arc::retain(request) as usize;
++    // The GTK request outlives the callback when the handler answers later, so
++    // the record holds a reference of its own until it is finished. A load
++    // answered straight into the view (`serve_custom_scheme`) has none.
++    if !gtk_request.is_null() {
++        // SAFETY: the live request this callback was given.
++        unsafe { (engine.api.g_object_ref)(gtk_request) };
++    }
+     SCHEME_TASKS
+         .lock()
+         .unwrap_or_else(|e| e.into_inner())
+         .push((
+             task as usize,
+             SchemeTask {
++                body: None,
++                kept: None,
++                status: None,
++                mime: None,
+                 request,
+-                ..SchemeTask::default()
++                gtk: gtk_request as usize,
++                view: view as usize,
++                url: url.to_string(),
+             },
+         ));
+     task
+ }
+ 
+-/// Ask the guest's scheme handler for `url` and take its answer.
++/// Start the guest's handler for `url`, answering `false` when no handler is
++/// registered for its scheme.
+ ///
+-/// Returns `None` when no handler is registered for the scheme. The task
+-/// record is removed here: the handlers wry installs answer synchronously
+-/// inside `startURLSchemeTask:`, which is what lets the GTK request be
+-/// finished before the callback returns.
+-fn scheme_answer(receiver: Id, url: &str) -> Option<(Vec<u8>, Option<String>)> {
+-    let (scheme, _) = url.split_once("://")?;
+-    let (_, _, configuration) = parts_of(receiver)?;
++/// The answer may come now (wry answers inside `-startURLSchemeTask:`) or on a
++/// later turn of the main loop; either way the GTK request stays referenced
++/// until `-didFinish` or `-didFailWithError:` takes the record.
++fn start_scheme_task(engine: &Engine, receiver: Id, url: &str, gtk_request: Ptr) -> bool {
++    let Some((scheme, _)) = url.split_once("://") else {
++        return false;
++    };
++    let Some((_, _, configuration)) = parts_of(receiver) else {
++        return false;
++    };
+     // SAFETY: a live configuration; null when no handler claimed `scheme`.
+     let handler = unsafe {
+         send!(
+@@ -1744,15 +1785,20 @@ fn scheme_answer(receiver: Id, url: &str) -> Option<(Vec<u8>, Option<String>)> {
+         )
+     };
+     if handler.is_null() {
+-        return None;
++        return false;
+     }
+-
+-    let task = scheme_task(url);
++    let task = scheme_task(engine, url, gtk_request, receiver);
+     // SAFETY: a handler object the guest registered answers the protocol.
+     unsafe {
+         send!(handler, "webView:startURLSchemeTask:",
+             receiver => Id, task => Id; ())
+     }
++    true
++}
++
++/// Take a finished task's record, releasing the task object once the guest's
++/// call that finished it has returned.
++fn finish_scheme_task(task: Id) -> Option<SchemeTask> {
+     let answer = {
+         let mut tasks = SCHEME_TASKS.lock().unwrap_or_else(|e| e.into_inner());
+         tasks
+@@ -1760,11 +1806,115 @@ fn scheme_answer(receiver: Id, url: &str) -> Option<(Vec<u8>, Option<String>)> {
+             .position(|(key, _)| *key == task as usize)
+             .map(|at| tasks.remove(at).1)
+     };
+-    // `scheme_task` made a +1 object; the handler has retained it if it needs
+-    // it past `startURLSchemeTask:`.
+-    objc::arc::release(task);
+-    let answer = answer?;
+-    Some((answer.kept.to_vec(), answer.mime))
++    if answer.is_some() {
++        // `scheme_task` made a +1 object, which the record kept alive. Let the
++        // guest's `-didFinish` return before the object can go.
++        let task = task as usize;
++        engine::defer(move || objc::arc::release(task as Id));
++    }
++    answer
++}
++
++/// Finish the GTK request with what the handler answered.
++fn finish_scheme_request(engine: &Engine, answer: &SchemeTask) {
++    let body = answer
++        .kept
++        .as_deref()
++        .or(answer.body.as_deref())
++        .unwrap_or_default();
++    if answer.gtk == 0 {
++        // A custom scheme answered before GTK had a handler for it: load the
++        // document straight into the view, as `serve_custom_scheme` asks.
++        let Some(receiver) = live_view(answer.view) else {
++            return;
++        };
++        let Some((_, gtk)) = gtk_of(receiver) else {
++            return;
++        };
++        let html = gtk::c_string(&String::from_utf8_lossy(body));
++        let base = gtk::c_string(&servable_base(&answer.url));
++        // SAFETY: the view's widget and two strings it copies.
++        unsafe { (engine.api.webkit_web_view_load_html)(gtk, html.as_ptr(), base.as_ptr()) };
++        if engine::tracing() {
++            let head = &body[..body.len().min(64)];
++            eprintln!(
++                "rosemary: webkit: scheme answered {} bytes, head {head:?}",
++                body.len()
++            );
++        }
++        return;
++    }
++    let api = engine.api;
++    let content_type = gtk::c_string(
++        answer
++            .mime
++            .as_deref()
++            .unwrap_or_else(|| content_type_for(&answer.url)),
++    );
++    // SAFETY: a copy of the body (GBytes owns its own), a stream over it, and
++    // the request those belong to. The stream and our reference are ours to
++    // release afterwards.
++    unsafe {
++        let bytes = (api.g_bytes_new)(body.as_ptr().cast(), body.len());
++        let stream = (api.g_memory_input_stream_new_from_bytes)(bytes);
++        (api.g_bytes_unref)(bytes);
++        (api.webkit_uri_scheme_request_finish)(
++            answer.gtk as Ptr,
++            stream,
++            body.len() as i64,
++            content_type.as_ptr(),
++        );
++        (api.g_object_unref)(stream);
++        (api.g_object_unref)(answer.gtk as Ptr);
++    }
++    if engine::tracing() {
++        eprintln!(
++            "rosemary: webkit: gtk scheme answered {} bytes as {content_type:?}",
++            body.len()
++        );
++    }
++}
++
++/// Fail the GTK request, as `-didFailWithError:` asks.
++fn fail_scheme_request(engine: &Engine, answer: &SchemeTask, message: &str) {
++    if answer.gtk == 0 {
++        return;
++    }
++    let api = engine.api;
++    let domain = gtk::c_string("RosemaryScheme");
++    let message = gtk::c_string(message);
++    // SAFETY: the request and a `GError` this function frees after WebKit has
++    // taken it.
++    unsafe {
++        let error = (api.g_error_new_literal)(
++            (api.g_quark_from_static_string)(domain.as_ptr()),
++            0,
++            message.as_ptr(),
++        );
++        (api.webkit_uri_scheme_request_finish_error)(answer.gtk as Ptr, error);
++        (api.g_error_free)(error);
++        (api.g_object_unref)(answer.gtk as Ptr);
++    }
++    if engine::tracing() {
++        eprintln!("rosemary: webkit: gtk scheme failed: {message:?}");
++    }
++}
++
++/// Take the copy of the body that is served, once the handler has finished.
++///
++/// The guest's malloc zone and this process's allocator share the address
++/// space, and the zone can reuse a range of memory it freed while a borrow was
++/// live: wry's request teardown zeroed the first word of the recorded body
++/// before `didFinish` returned. A copy taken during `-didReceiveData:` can be
++/// in that range, so the served copy is taken here, after the teardown, and
++/// lives in the task record until the answer is handed to GTK.
++fn keep_scheme_body(task: Id) {
++    let mut tasks = SCHEME_TASKS.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((_, answer)) = tasks.iter_mut().find(|(key, _)| *key == task as usize) {
++        if let Some(body) = &answer.body {
++            answer.kept = Some(body.as_slice().into());
++        }
++    }
+ }
+ 
+ /// Record what a handler answered, for the objects it answers on.
+@@ -1779,18 +1929,42 @@ pub(crate) fn note_scheme_answer(
+         answer.status = status.or(answer.status);
+         answer.mime = mime.or(answer.mime.take());
+         if let Some(bytes) = body {
+-            // The guest's malloc zone and this process's allocator share the
+-            // address space, and the zone can reuse a range of memory it freed
+-            // while a borrow was live. wry's request teardown zeroed the first
+-            // word of the recorded body before `didFinish` returned. The
+-            // served copy is taken a moment later, into an allocation the
+-            // teardown has not been seen to reuse; `body` is kept as well, for
+-            // anything that asks the record's raw length.
++            // Chunks append to one buffer; the served copy is taken in
++            // `keep_scheme_body`, so a chunked answer does not copy (or leak)
++            // the whole body once per chunk.
+             match &mut answer.body {
+                 Some(existing) => existing.extend_from_slice(&bytes),
+                 None => answer.body = Some(bytes),
+             }
+-            answer.kept = Box::leak(answer.body.clone().unwrap().into_boxed_slice());
++        }
++    }
++}
++
++/// Drop the tasks a view still had in flight, which can no longer be finished.
++fn forget_scheme_tasks(view: Id) {
++    let Some(engine) = engine::get() else {
++        return;
++    };
++    let taken = {
++        let mut tasks = SCHEME_TASKS.lock().unwrap_or_else(|e| e.into_inner());
++        let mut taken = Vec::new();
++        let mut at = 0;
++        while at < tasks.len() {
++            if tasks[at].1.view == view as usize {
++                let (task, answer) = tasks.remove(at);
++                let task = task;
++                engine::defer(move || objc::arc::release(task as Id));
++                taken.push(answer);
++            } else {
++                at += 1;
++            }
++        }
++        taken
++    };
++    for answer in taken {
++        if answer.gtk != 0 {
++            // SAFETY: the reference `scheme_task` took on the request.
++            unsafe { (engine.api.g_object_unref)(answer.gtk as Ptr) };
+         }
+     }
+ }
+@@ -1821,9 +1995,53 @@ unsafe extern "C" fn task_did_receive_data(receiver: Id, _sel: Sel, data: Id) {
+ 
+ unsafe extern "C" fn task_did_finish(receiver: Id, _sel: Sel) {
+     note_scheme_answer(receiver, None, None, None);
++    keep_scheme_body(receiver);
++    answer_scheme_task(receiver, None);
++}
++
++unsafe extern "C" fn task_did_fail(receiver: Id, _sel: Sel, error: Id) {
++    let message = match error.is_null() {
++        true => "the handler failed the request".to_string(),
++        false => {
++            // SAFETY: the `NSError` the handler failed the task with.
++            let text = unsafe { send!(error, "localizedDescription"; Id) };
++            match text.is_null() {
++                true => "the handler failed the request".to_string(),
++                false => engine::text_of(text),
++            }
++        }
++    };
++    answer_scheme_task(receiver, Some(message));
++}
++
++/// Finish `task` on the thread GTK runs on, wherever the handler answered.
++///
++/// wry answers inside `-startURLSchemeTask:`, so it is already there; a handler
++/// that fetched its body on a worker thread may call `-didFinish` from it.
++fn answer_scheme_task(task: Id, failure: Option<String>) {
++    if engine::on_thread() {
++        if let Some(engine) = engine::get() {
++            finish_answer(engine, task, failure);
++        }
++        return;
++    }
++    let task = task as usize;
++    engine::defer_from_thread(move || {
++        if let Some(engine) = engine::get() {
++            finish_answer(engine, task as Id, failure);
++        }
++    });
+ }
+ 
+-unsafe extern "C" fn task_did_fail(_receiver: Id, _sel: Sel, _error: Id) {}
++fn finish_answer(engine: &'static Engine, task: Id, failure: Option<String>) {
++    let Some(answer) = finish_scheme_task(task) else {
++        return;
++    };
++    match failure {
++        Some(message) => fail_scheme_request(engine, &answer, &message),
++        None => finish_scheme_request(engine, &answer),
++    }
++}
+ 
+ unsafe extern "C" fn task_request(receiver: Id, _sel: Sel) -> Id {
+     SCHEME_TASKS
+@@ -1859,6 +2077,17 @@ fn object_of_gtk(gtk: Ptr) -> Option<Id> {
+     })
+ }
+ 
++/// `object` if it is still one of the live web views.
++fn live_view(object: usize) -> Option<Id> {
++    VIEWS.with(|views| {
++        views
++            .borrow()
++            .iter()
++            .any(|view| view.object == object)
++            .then_some(object as Id)
++    })
++}
++
+ /// A content type for a response that came without one, by file extension.
+ fn content_type_for(url: &str) -> &'static str {
+     let path = url.split(['?', '#']).next().unwrap_or(url);
+@@ -1884,8 +2113,10 @@ fn content_type_for(url: &str) -> &'static str {
+     }
+ }
+ 
+-/// Hand a GTK custom-scheme request to the guest's `WKURLSchemeHandler` and
+-/// answer with what it returned.
++/// Hand a GTK custom-scheme request to the guest's `WKURLSchemeHandler`.
++///
++/// The handler may answer now or later; the record it makes owns the request
++/// until `-didFinish` or `-didFailWithError:` finishes it.
+ unsafe extern "C" fn gtk_scheme_request(request: Ptr, _data: Ptr) {
+     let Some(engine) = engine::get() else {
+         return;
+@@ -1894,28 +2125,23 @@ unsafe extern "C" fn gtk_scheme_request(request: Ptr, _data: Ptr) {
+     // SAFETY: the request the WebKit context handed us.
+     let view = unsafe { (api.webkit_uri_scheme_request_get_web_view)(request) };
+     let url = unsafe { gtk::text((api.webkit_uri_scheme_request_get_uri)(request)) };
+-    let answer = object_of_gtk(view).and_then(|object| scheme_answer(object, &url));
+-    let (body, mime) = answer.unwrap_or_default();
+-    let content_type = gtk::c_string(mime.as_deref().unwrap_or_else(|| content_type_for(&url)));
+-    // SAFETY: a copy of the body (GBytes owns its own), a stream over it, and
+-    // the request those belong to. The stream is ours to release afterwards.
++    if object_of_gtk(view).is_some_and(|object| start_scheme_task(engine, object, &url, request)) {
++        return;
++    }
++    // No handler for the scheme: answer empty, with the URL's own content type,
++    // as a request that no guest claimed.
++    let content_type = gtk::c_string(content_type_for(&url));
++    // SAFETY: an empty buffer, a stream over it, and the request those belong
++    // to. The stream is ours to release afterwards.
+     unsafe {
+-        let bytes = (api.g_bytes_new)(body.as_ptr().cast(), body.len());
++        let bytes = (api.g_bytes_new)(std::ptr::null(), 0);
+         let stream = (api.g_memory_input_stream_new_from_bytes)(bytes);
+         (api.g_bytes_unref)(bytes);
+-        (api.webkit_uri_scheme_request_finish)(
+-            request,
+-            stream,
+-            body.len() as i64,
+-            content_type.as_ptr(),
+-        );
++        (api.webkit_uri_scheme_request_finish)(request, stream, 0, content_type.as_ptr());
+         (api.g_object_unref)(stream);
+     }
+     if engine::tracing() {
+-        eprintln!(
+-            "rosemary: webkit: gtk scheme answered {} bytes as {content_type:?}",
+-            body.len()
+-        );
++        eprintln!("rosemary: webkit: gtk scheme answered 0 bytes as {content_type:?}");
+     }
+ }
+ 

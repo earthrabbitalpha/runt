@@ -1,0 +1,22 @@
+diff --git a/crates/appkit/src/lib.rs b/crates/appkit/src/lib.rs
+index 950e4ebbb234ab908741d357dd9fbd82ead9de26..f97f0ddc3eb43662ffb02e7de0c78455418bad9c 100644
+--- a/crates/appkit/src/lib.rs
++++ b/crates/appkit/src/lib.rs
+@@ -1132,6 +1132,17 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
+     ("_NSObservedObjectKey", "NSObservedObject"),
+     ("_NSObservedKeyPathKey", "NSObservedKeyPath"),
+     ("_NSOptionsKey", "NSOptions"),
++    // `-[NSApplication orderFrontStandardAboutPanelWithOptions:]` keys. Their
++    // values match what `about::about` reads back out of the options dictionary.
++    ("_NSAboutPanelOptionApplicationIcon", "ApplicationIcon"),
++    ("_NSAboutPanelOptionApplicationName", "ApplicationName"),
++    (
++        "_NSAboutPanelOptionApplicationVersion",
++        "ApplicationVersion",
++    ),
++    ("_NSAboutPanelOptionVersion", "Version"),
++    ("_NSAboutPanelOptionCredits", "Credits"),
++    ("_NSAboutPanelOptionCopyright", "Copyright"),
+ ];
+ 
+ /// `NSFontWeight` globals, which are **`CGFloat` variables** and not pointers.

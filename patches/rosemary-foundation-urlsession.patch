@@ -1,0 +1,139 @@
+diff --git a/crates/corefoundation/src/boxed.rs b/crates/corefoundation/src/boxed.rs
+index 229f76bbca40cc5cc4d64aa39bb1fe008c86906b..d03df326e375a373ade2c09b46574f8973593a58 100644
+--- a/crates/corefoundation/src/boxed.rs
++++ b/crates/corefoundation/src/boxed.rs
+@@ -58,6 +58,25 @@ pub fn make<T>(class: &'static Class, contents: T) -> CFTypeRef {
+     body as CFTypeRef
+ }
+ 
++/// Fill the contents word of a live `Body<T>`, as an `-init` does to the
++/// object `alloc` returned.
++///
++/// # Safety
++///
++/// `object` is a live instance of the class [`register`] made for `T`; its
++/// contents word is null or a box this module's allocator made (a fresh
++/// `class_createInstance` is zeroed, so a single `-init` finds null).
++pub unsafe fn place_contents<T>(object: CFTypeRef, contents: T) {
++    let body = object as *mut Body<T>;
++    if !(*body).contents.is_null() {
++        // SAFETY: a box this module's allocator made, per the caller; a second
++        // `-init` replaces the first's state, which is what Apple's does too.
++        drop(Box::from_raw((*body).contents));
++    }
++    // SAFETY: a fresh box, kept for the object's lifetime by `-dealloc`.
++    (*body).contents = Box::into_raw(Box::new(contents));
++}
++
+ /// The contents of `object`, if it is an instance of `class`.
+ ///
+ /// # Safety
+diff --git a/crates/foundation/src/urlsession.rs b/crates/foundation/src/urlsession.rs
+index 566e43c25107327cc0b30db474ec43f6c633a5cc..a3eb83614cca2f4967da6b09cde78fbd36ed4bd8 100644
+--- a/crates/foundation/src/urlsession.rs
++++ b/crates/foundation/src/urlsession.rs
+@@ -264,6 +264,11 @@ unsafe extern "C" fn set_http_body(receiver: Id, _sel: Sel, data: Id) {
+     }
+ }
+ 
++/// `-HTTPBodyStream`: nil, because every body this runtime keeps is in memory.
++unsafe extern "C" fn http_body_stream(_receiver: Id, _sel: Sel) -> Id {
++    std::ptr::null_mut()
++}
++
+ unsafe extern "C" fn http_body(receiver: Id, _sel: Sel) -> Id {
+     // SAFETY: the receiver is a request this module made.
+     let Some(request) = (unsafe { request_of(receiver) }) else {
+@@ -355,6 +360,73 @@ unsafe extern "C" fn all_header_fields(receiver: Id, _sel: Sel) -> Id {
+     headers_dictionary(&response.headers)
+ }
+ 
++/// `-[NSHTTPURLResponse initWithURL:statusCode:HTTPVersion:headerFields:]`.
++///
++/// wry builds the response a custom-protocol task is answered with this way:
++/// the URL, the status code and the header dictionary a handler supplied. The
++/// HTTP version is accepted and dropped - this runtime's responses are all
++/// HTTP/1.1, which is all WebKitGTK serves under the scenes.
++///
++/// # Safety
++///
++/// `receiver` is a freshly allocated `NSHTTPURLResponse`; `url` is null or an
++/// `NSURL`; `http_version` is null or a string; `header_fields` is null or a
++/// dictionary of string pairs.
++unsafe extern "C" fn init_with_url_status_code_http_version_header_fields(
++    receiver: Id,
++    _sel: Sel,
++    url: Id,
++    status: i64,
++    _http_version: Id,
++    header_fields: Id,
++) -> Id {
++    let Some(url) = (unsafe { crate::url::text_of(url) }) else {
++        return std::ptr::null_mut();
++    };
++    let headers = unsafe { string_dictionary_headers(header_fields) };
++    // SAFETY: the receiver is a live `Body<Response>` of the class this module
++    // registered. `class_createInstance` zeroes the contents word, so this
++    // initializer is the one that fills it.
++    unsafe {
++        corefoundation::boxed::place_contents::<Response>(
++            receiver as CFTypeRef,
++            Response {
++                url,
++                status: status.clamp(0, u16::MAX as i64) as u16,
++                headers,
++            },
++        )
++    };
++    receiver
++}
++
++/// The string pairs of a dictionary, as the caller's strings.
++///
++/// # Safety
++///
++/// `dictionary` is null or a dictionary whose keys and values are strings.
++unsafe fn string_dictionary_headers(dictionary: Id) -> Vec<(String, String)> {
++    if dictionary.is_null() {
++        return Vec::new();
++    }
++    // SAFETY: null checked, and the call guarantees a dictionary.
++    let Some(dictionary) =
++        (unsafe { corefoundation::collections::dictionary(dictionary as CFTypeRef) })
++    else {
++        return Vec::new();
++    };
++    dictionary
++        .entries()
++        .iter()
++        .map(|(key, value)| unsafe {
++            (
++                String::from_utf8_lossy(&crate::string::bytes(*key as Id)).into_owned(),
++                String::from_utf8_lossy(&crate::string::bytes(*value as Id)).into_owned(),
++            )
++        })
++        .collect()
++}
++
+ fn headers_dictionary(headers: &[(String, String)]) -> Id {
+     let pairs: Vec<(CFTypeRef, CFTypeRef)> = headers
+         .iter()
+@@ -995,6 +1067,9 @@ pub(crate) fn install() {
+         "URL" => request_url, c"@16@0:8";
+         "HTTPMethod" => http_method, c"@16@0:8";
+         "HTTPBody" => http_body, c"@16@0:8";
++        // wry reads this to decide whether a request carries a stream; this
++        // runtime keeps every body in memory, so there is never one.
++        "HTTPBodyStream" => http_body_stream, c"@16@0:8";
+         "valueForHTTPHeaderField:" => value_for_header, c"@24@0:8@16";
+         "allHTTPHeaderFields" => request_headers, c"@16@0:8";
+         "timeoutInterval" => timeout_interval, c"d16@0:8";
+@@ -1021,6 +1096,8 @@ pub(crate) fn install() {
+     methods!(response, {
+         "statusCode" => status_code, c"q16@0:8";
+         "allHeaderFields" => all_header_fields, c"@16@0:8";
++        "initWithURL:statusCode:HTTPVersion:headerFields:"
++            => init_with_url_status_code_http_version_header_fields, c"@48@0:8@16q24@32@40";
+     });
+ 
+     let task = task_class();
