@@ -2,6 +2,16 @@
 
 All notable changes to Runt are documented here.
 
+## Unreleased
+
+### Changed
+
+- Opiumware Roblox pin bumped to 0.749.0.7491426
+  (`version-b1d67a8b6a484cff`, SHA-256 `f1840283…`). With the current pinned
+  Opiumware payload this build opens the executor listener, but script
+  execution goes nowhere (see `docs/maintainers/compatibility.md`); the
+  payload pins and injection verification still need re-checking.
+
 ## 0.1.0 - 2026-12-12
 
 ### Changed

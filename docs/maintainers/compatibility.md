@@ -1,5 +1,12 @@
 ## Current compatibility state (as of 2026-12)
 
+> Pin note (2026-12-15): the default client pin in `config.rs` is now
+> 0.749.0.7491426 (`version-b1d67a8b6a484cff`, SHA-256 `f1840283…`). The
+> executor results below were measured on 0.748.0.7481526; on 0.749 the
+> 8390 listener opens and leave→rejoin survives, but script execution does
+> not complete with the current payload (see below). Re-check the payload
+> pins and re-run injection verification before treating this as supported.
+
 The executor results below were measured with the current Opiumware v3 payload
 on the 0.748.0.7481526 client, which remains the default pin: it follows the
 version in Opiumware's own install script (`version-445548190fe44ee2`), the

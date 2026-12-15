@@ -21,9 +21,9 @@ pub const DEFAULT_ROSEMARY_REF: &str = "119d8950c2b66a16b1a23a53c400736e70adf77d
 /// payload supports. Keep this in sync with the payload pins below.
 /// "latest" (or an empty version) asks the deployment API for the current
 /// production build instead.
-pub const DEFAULT_ROBLOX_VERSION: &str = "version-445548190fe44ee2";
+pub const DEFAULT_ROBLOX_VERSION: &str = "version-b1d67a8b6a484cff";
 pub const DEFAULT_ROBLOX_SHA256: &str =
-    "0d6be366b26c29412e705b031a42b91fe7dc21a7a4cf620f33e11a552d9d1268";
+    "f184028330b8f6c3069f1845a7bb7beace251c92119fdce32a48b400421c4444";
 
 /// DefaultOpiumwareScriptURL is the vendor installer script whose DYLIB,
 /// RESOURCES and UI assignments are resolved first at install time. The
