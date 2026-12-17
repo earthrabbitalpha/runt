@@ -4,7 +4,7 @@
 //! confirm/prompt/select block only the worker on a reply channel while
 //! the dialog is answered on the GTK thread.
 
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{Sender, channel};
 
 use runt_core::ui::Ui;
 

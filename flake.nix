@@ -48,7 +48,7 @@
         RUNT_BUILD_DATE = self.lastModifiedDate or "unknown";
         meta = with pkgs.lib; {
           description = "Run the macOS Roblox client on Linux";
-          homepage = "https://github.com/pettytheftcars/runt";
+          homepage = "https://github.com/earthrabbitalpha/runt";
           license = licenses.gpl3Plus;
           mainProgram = "runt";
           platforms = platforms.linux;
@@ -82,6 +82,11 @@
             # so `nix develop` launches get real Lucide icons instead of
             # "Unrecognized image file format" Adwaita fallbacks.
             librsvg
+            glib
+            gdk-pixbuf
+            gsettings-desktop-schemas
+            squashfs-tools
+            curl
           ];
         };
       });

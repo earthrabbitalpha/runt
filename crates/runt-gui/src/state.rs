@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
 
 use gtk4::prelude::*;
 use runt_core::config::Config;
@@ -812,10 +812,12 @@ impl App {
         match (settings.enabled, existing) {
             (true, Some(tx)) => {
                 let _ = tx.send(runt_core::discord_rpc::Command::SetSettings(settings));
+                self.replay_discord_join(&tx);
             }
             (true, None) => {
                 let tx = runt_core::discord_rpc::spawn(self.cfg_snapshot());
                 let _ = tx.send(runt_core::discord_rpc::Command::SetSettings(settings));
+                self.replay_discord_join(&tx);
                 self.state.borrow_mut().discord_rpc_tx = Some(tx);
             }
             (false, Some(tx)) => {
@@ -824,6 +826,18 @@ impl App {
                 self.state.borrow_mut().discord_rpc_tx = None;
             }
             (false, None) => {}
+        }
+    }
+
+    /// Re-send the server currently being played (if any) so enabling
+    /// RPC mid-game shows presence immediately instead of waiting for
+    /// the next join. The service dedupes identical joins, so this
+    /// is a no-op when the presence is already up. GTK thread only.
+    fn replay_discord_join(&self, tx: &std::sync::mpsc::Sender<runt_core::discord_rpc::Command>) {
+        if let Some(info) = self.state.borrow().last_server_info.clone() {
+            let _ = tx.send(runt_core::discord_rpc::Command::Join(discord_join_info(
+                &info,
+            )));
         }
     }
 
@@ -886,6 +900,21 @@ impl App {
             runt_core::fastflags::load_flags(&state.cfg)
         };
         self.state.borrow_mut().fastflags = flags;
+    }
+}
+
+/// Map a watcher sighting onto the RPC service's join record.
+fn discord_join_info(
+    info: &runt_core::serverwatch::ServerInfo,
+) -> runt_core::discord_rpc::JoinInfo {
+    runt_core::discord_rpc::JoinInfo {
+        place_id: info.place_id.clone(),
+        job_id: info.job_id.clone(),
+        user_id: info.user_id.clone(),
+        ip: info.ip.clone(),
+        city: info.city.clone(),
+        country: info.country.clone(),
+        ping_ms: info.ping_ms,
     }
 }
 
@@ -979,17 +1008,9 @@ pub fn drain_events(app: &App, rx: &Receiver<GuiEvent>) {
             GuiEvent::ServerInfo(info) => {
                 let tx = app.state.borrow().discord_rpc_tx.clone();
                 if let Some(tx) = tx {
-                    let _ = tx.send(runt_core::discord_rpc::Command::Join(
-                        runt_core::discord_rpc::JoinInfo {
-                            place_id: info.place_id.clone(),
-                            job_id: info.job_id.clone(),
-                            user_id: info.user_id.clone(),
-                            ip: info.ip.clone(),
-                            city: info.city.clone(),
-                            country: info.country.clone(),
-                            ping_ms: info.ping_ms,
-                        },
-                    ));
+                    let _ = tx.send(runt_core::discord_rpc::Command::Join(discord_join_info(
+                        &info,
+                    )));
                 }
                 app.state.borrow_mut().last_server_info = Some(info);
                 crate::window::update_hud(app);

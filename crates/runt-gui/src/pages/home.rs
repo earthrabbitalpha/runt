@@ -5,7 +5,7 @@
 
 use gtk4::prelude::*;
 
-use crate::state::{roblox_version_display, App};
+use crate::state::{App, roblox_version_display};
 use crate::style;
 use crate::widgets;
 

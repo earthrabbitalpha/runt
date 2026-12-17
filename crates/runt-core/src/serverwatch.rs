@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A game server resolved from one log line.
@@ -489,8 +489,9 @@ pub fn latest_log_file(cfg: &crate::config::Config, prefix_dir: &str) -> Option<
 
 /// Watch the newest log in `prefix_dir` on a background thread until
 /// `cancel` is set, notifying once per newly seen server address.
-/// The log is re-discovered every fifth poll (about every 5 s) and a
-/// shrunk file (rotation) restarts the read at offset zero.
+/// The log is re-discovered every poll and a shrunk file (rotation)
+/// restarts the read at offset zero. Adopted files are rescanned in
+/// catch-up mode (see `spawn_with_events`).
 pub fn spawn(
     cfg: crate::config::Config,
     prefix_dir: String,
@@ -515,6 +516,26 @@ pub fn spawn_with_callback(
 /// [`is_leave_line`]), so overlays/RPC can clear stale presence.
 /// Join state resets on leave, so rejoining the same server emits a
 /// fresh join.
+///
+/// When a log file is (re)adopted — watcher start, switch to a new
+/// launch's file, rotation — it is rescanned from the start in
+/// catch-up mode: joins are buffered and only the candidate still
+/// open at EOF (no later leave line) is emitted, once, and only
+/// when the file was freshly modified at adoption. This surfaces
+/// sessions that joined before the watcher adopted their file
+/// (cold browser launches join seconds after spawn, routinely
+/// inside the old adopt-at-EOF skip window) without replaying
+/// finished sessions as stale joins.
+/// A join sighted while (re)adopting a log file, held back until
+/// the adoption scan reaches EOF: emitted only if the file ends
+/// mid-session. See [`spawn_with_events`].
+struct ReplayJoin {
+    place_id: String,
+    job_id: String,
+    user_id: String,
+    ip: String,
+}
+
 pub fn spawn_with_events(
     cfg: crate::config::Config,
     prefix_dir: String,
@@ -532,23 +553,43 @@ pub fn spawn_with_events(
         let mut emitted_jobs: HashSet<String> = HashSet::new();
         let mut emitted_this_session = false;
         let mut enriched_places: HashSet<String> = HashSet::new();
-        let mut polls: u64 = 0;
+        // Adoption-scan state: while `catch_up`, anchored joins are
+        // buffered in `replay_candidate` instead of emitted.
+        let mut catch_up = false;
+        let mut adopt_fresh = false;
+        let mut replay_candidate: Option<ReplayJoin> = None;
         while !cancel.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(1));
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            polls += 1;
-            if current.is_none() || polls % 5 == 0 {
-                if let Some(found) = latest_log_file(&cfg, &prefix_dir) {
-                    if current.as_deref() != Some(found.as_path()) {
-                        // Start at EOF: joins already in the file are in
-                        // server-history.json; replaying them would emit
-                        // stale joins (junk rows, stale RPC presence) on
-                        // every watcher start or log switch.
-                        offset = std::fs::metadata(&found).map(|m| m.len()).unwrap_or(0);
-                        current = Some(found);
-                    }
+            // Re-discover every poll (a few directory reads): a
+            // client launched a second ago must be adopted before
+            // its join sequence scrolls past. The old
+            // every-fifth-poll cadence plus adopt-at-EOF routinely
+            // skipped cold browser launches, whose join lands
+            // seconds after spawn — GUI launches join later, from
+            // the executor UI, with the watcher already settled.
+            if let Some(found) = latest_log_file(&cfg, &prefix_dir) {
+                if current.as_deref() != Some(found.as_path()) {
+                    offset = 0;
+                    catch_up = true;
+                    adopt_fresh = std::fs::metadata(&found)
+                        .and_then(|m| m.modified())
+                        .map(|t| {
+                            t.elapsed()
+                                .map(|d| d <= Duration::from_secs(120))
+                                .unwrap_or(true)
+                        })
+                        .unwrap_or(false);
+                    replay_candidate = None;
+                    pending_ip = None;
+                    pending_place = None;
+                    pending_job = None;
+                    pending_user = None;
+                    emitted_jobs.clear();
+                    emitted_this_session = false;
+                    current = Some(found);
                 }
             }
             let Some(path) = &current else {
@@ -559,8 +600,19 @@ pub fn spawn_with_events(
                 Err(_) => continue,
             };
             if len < offset {
-                // Rotation: jump to the new end rather than replaying.
-                offset = len;
+                // Rotation (truncated/recreated file): rescan from
+                // the start in catch-up mode, so a join written
+                // right after truncation is not skipped either.
+                offset = 0;
+                catch_up = true;
+                adopt_fresh = true;
+                replay_candidate = None;
+                pending_ip = None;
+                pending_place = None;
+                pending_job = None;
+                pending_user = None;
+                emitted_jobs.clear();
+                emitted_this_session = false;
             }
             if len <= offset {
                 continue;
@@ -589,11 +641,15 @@ pub fn spawn_with_events(
                     pending_user = Some(user);
                 }
                 if is_leave_line(line) {
-                    if emitted_this_session {
+                    // During a catch-up scan the leave only drops
+                    // the buffered candidate; the GUI never showed
+                    // that session, so no leave event.
+                    if emitted_this_session && !catch_up {
                         on_leave();
                     }
                     emitted_this_session = false;
                     emitted_jobs.clear();
+                    replay_candidate = None;
                     pending_ip = None;
                     pending_place = None;
                     pending_job = None;
@@ -626,6 +682,18 @@ pub fn spawn_with_events(
                     continue;
                 }
                 emitted_this_session = true;
+                if catch_up {
+                    // Buffer until the adoption scan reaches EOF
+                    // (below): emitted only if this session is
+                    // still open there; a later leave line drops it.
+                    replay_candidate = Some(ReplayJoin {
+                        place_id: place_id.clone(),
+                        job_id: job_id.clone(),
+                        user_id: pending_user.clone().unwrap_or_default(),
+                        ip,
+                    });
+                    continue;
+                }
                 let (city, country) = lookup_geo(&cfg, &ip).unwrap_or((None, None));
                 let ping_ms = measure_ping(&ip);
                 let info = ServerInfo {
@@ -670,6 +738,37 @@ pub fn spawn_with_events(
                             }
                         }
                     });
+                }
+            }
+
+            if catch_up {
+                catch_up = false;
+                // Catch-up emit: the adopted file ended mid-session
+                // (no leave after the candidate join) and was fresh
+                // at adoption, so that session is live — surface it
+                // once. Record + on_join only: no desktop
+                // notification or enrichment for a session that was
+                // already running when its file was adopted.
+                if adopt_fresh {
+                    if let Some(candidate) = replay_candidate.take() {
+                        let place_id = candidate.place_id.clone();
+                        let (city, country) =
+                            lookup_geo(&cfg, &candidate.ip).unwrap_or((None, None));
+                        let ping_ms = measure_ping(&candidate.ip);
+                        let info = ServerInfo {
+                            place_id: candidate.place_id,
+                            job_id: candidate.job_id,
+                            user_id: candidate.user_id,
+                            ip: candidate.ip,
+                            city,
+                            country,
+                            ping_ms,
+                        };
+                        if !place_id.is_empty() {
+                            record_join(&cfg, &info, &place_id);
+                        }
+                        on_join(info);
+                    }
                 }
             }
         }
@@ -1009,8 +1108,7 @@ mod tests {
     fn extract_skips_private_rcc_address() {
         // Real 0.748 client lines: the internal RCC address must not be
         // picked, and the public UDMUX/server address must be.
-        let joining =
-            "2026-12-11T08:01:21.404Z,67.404655,f1480000,6 [FLog::Output] ! Joining game 'b90be3f3' place 142823291 at 10.33.0.6";
+        let joining = "2026-12-11T08:01:21.404Z,67.404655,f1480000,6 [FLog::Output] ! Joining game 'b90be3f3' place 142823291 at 10.33.0.6";
         assert_eq!(extract_server_ip(joining), None);
         let udmux = "2026-12-11T08:01:21.414Z,67.414192,f1f90000,7 [FLog::Network] UDMUX Address = 128.116.86.33, Port = 56007 | RCC Server Address = 10.33.0.6, Port = 56007";
         assert_eq!(extract_server_ip(udmux), Some("128.116.86.33".to_string()));
@@ -1048,7 +1146,9 @@ mod tests {
     #[test]
     fn extract_job_and_user_id_variants() {
         assert_eq!(
-            extract_job_id("! Joining game 'e918b0c6-befc-47b4-81c0-f5f25a247f02' place 142823291 at 10.33.0.6"),
+            extract_job_id(
+                "! Joining game 'e918b0c6-befc-47b4-81c0-f5f25a247f02' place 142823291 at 10.33.0.6"
+            ),
             Some("e918b0c6-befc-47b4-81c0-f5f25a247f02".to_string())
         );
         assert_eq!(extract_job_id("! Joining game 'job' place 1"), None);
@@ -1080,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn watcher_emits_once_per_join_without_replay() {
+    fn watcher_catch_up_emits_open_session_once() {
         let dir = TestDir::new("watch-e2e");
         let cfg = dir.cfg();
         let prefix = dir.0.join("prefix");
@@ -1089,7 +1189,8 @@ mod tests {
         std::fs::create_dir_all(&roblox_logs).unwrap();
         let log_path = roblox_logs.join("game.log");
         // A complete join sequence already in the file before the
-        // watcher starts: must NOT be replayed as a fresh join.
+        // watcher starts, with no leave after it: the session is
+        // still open, so adoption catches it up exactly once.
         std::fs::write(
             &log_path,
             "2026-12-11T08:01:20.850Z,66.8,abc,6,Info [FLog::GameJoinUtil] BODY: {\"placeId\":142823291}\n\
@@ -1122,11 +1223,27 @@ mod tests {
                 leaves_cb.fetch_add(1, Ordering::SeqCst);
             },
         );
-        // No replay: the pre-existing join produces nothing.
-        std::thread::sleep(Duration::from_millis(2500));
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "watcher replayed pre-existing log content: {:?}",
+        // Catch-up: the pre-existing still-open join emits exactly
+        // once (geo/ping lookups make this asynchronous).
+        let mut caught_up = false;
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(250));
+            if !seen.lock().unwrap().is_empty() {
+                caught_up = true;
+                break;
+            }
+        }
+        assert!(caught_up, "watcher did not catch up the open session");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "catch-up must emit exactly once: {:?}",
+            seen.lock().unwrap()
+        );
+        assert_eq!(
+            seen.lock().unwrap()[0].job_id,
+            "11111111-2222-3333-4444-555555555555",
+            "catch-up emit should carry the pre-existing job: {:?}",
             seen.lock().unwrap()
         );
         // A live join sequence emits exactly once, anchored on the
@@ -1141,7 +1258,7 @@ mod tests {
         let mut found = false;
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(250));
-            if !seen.lock().unwrap().is_empty() {
+            if seen.lock().unwrap().len() >= 2 {
                 found = true;
                 break;
             }
@@ -1156,7 +1273,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2500));
         assert_eq!(
             seen.lock().unwrap().len(),
-            1,
+            2,
             "junk/duplicate lines must not emit: {:?}",
             seen.lock().unwrap()
         );
@@ -1175,7 +1292,7 @@ mod tests {
         let mut rejoined = false;
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(250));
-            if seen.lock().unwrap().len() >= 2 {
+            if seen.lock().unwrap().len() >= 3 {
                 rejoined = true;
                 break;
             }
@@ -1186,13 +1303,17 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(leaves.load(Ordering::SeqCst), 1);
         assert_eq!(
-            seen[0].job_id, "e918b0c6-befc-47b4-81c0-f5f25a247f02",
-            "first emit should carry the first job: {seen:?}"
+            seen[0].job_id, "11111111-2222-3333-4444-555555555555",
+            "first emit should be the catch-up of the pre-existing job: {seen:?}"
         );
-        assert_eq!(seen[0].user_id, "1868287044");
         assert_eq!(
-            seen[1].job_id, "a6fa7460-61f9-401d-81e5-e1ebcf6b7c78",
-            "second emit should carry the rejoin job: {seen:?}"
+            seen[1].job_id, "e918b0c6-befc-47b4-81c0-f5f25a247f02",
+            "second emit should carry the first live job: {seen:?}"
+        );
+        assert_eq!(seen[1].user_id, "1868287044");
+        assert_eq!(
+            seen[2].job_id, "a6fa7460-61f9-401d-81e5-e1ebcf6b7c78",
+            "third emit should carry the rejoin job: {seen:?}"
         );
         // History holds exactly the one place row, updated by the
         // rejoin; no place-less junk rows.
@@ -1201,6 +1322,87 @@ mod tests {
         assert_eq!(history[0].place_id, "142823291");
         assert_eq!(history[0].ip, "128.116.86.33");
         assert_eq!(history[0].job_id, "a6fa7460-61f9-401d-81e5-e1ebcf6b7c78");
+    }
+
+    #[test]
+    fn watcher_no_emit_for_finished_session_in_existing_log() {
+        // A pre-existing log whose session ended (leave lines after
+        // the join) must not catch up: replaying it would resurrect
+        // a stale presence. Live tailing works afterwards.
+        let dir = TestDir::new("watch-finished");
+        let cfg = dir.cfg();
+        let prefix = dir.0.join("prefix");
+        let home = crate::config::guest_home_for(prefix.to_string_lossy().as_ref());
+        let roblox_logs = Path::new(&home).join("Library/Logs/Roblox");
+        std::fs::create_dir_all(&roblox_logs).unwrap();
+        let log_path = roblox_logs.join("game.log");
+        std::fs::write(
+            &log_path,
+            "2026-12-11T08:01:20.850Z,66.8,abc,6,Info [FLog::GameJoinUtil] BODY: {\"placeId\":142823291}\n\
+             2026-12-11T08:01:21.404Z,67.4,def,6 [FLog::Output] ! Joining game '11111111-2222-3333-4444-555555555555' place 142823291 at 10.33.0.6\n\
+             2026-12-11T08:01:21.414Z,67.4,def,7 [FLog::Network] UDMUX Address = 128.116.86.33, Port = 56007 | RCC Server Address = 10.33.0.6, Port = 56007\n\
+             2026-12-11T08:01:21.420Z,67.4,def,6 [FLog::NetworkClient] Connection accepted from 128.116.86.33|56007\n\
+             2026-12-11T08:05:21.414Z,307.4,def,6 [FLog::SingleSurfaceApp] leaveUGCGameInternal\n\
+             2026-12-11T08:05:21.464Z,307.4,def,7 [FLog::Network] Time to disconnect replication data: 0.468400\n",
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<ServerInfo>::new()));
+        let seen_cb = seen.clone();
+        let leaves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leaves_cb = leaves.clone();
+        let handle = spawn_with_events(
+            cfg.clone(),
+            prefix.to_string_lossy().into_owned(),
+            cancel.clone(),
+            move |info| {
+                seen_cb.lock().unwrap().push(info);
+            },
+            move || {
+                leaves_cb.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "finished session must not catch up: {:?}",
+            seen.lock().unwrap()
+        );
+        assert_eq!(
+            leaves.load(Ordering::SeqCst),
+            0,
+            "replayed leave must not fire on_leave"
+        );
+        // A live join appended afterwards emits normally.
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            f.write_all(
+                "2026-12-11T08:10:20.850Z,400.8,abc,6,Info [FLog::GameJoinUtil] BODY: {\"placeId\":142823291}\n\
+                 2026-12-11T08:10:21.404Z,401.4,def,6 [FLog::Output] ! Joining game 'e918b0c6-befc-47b4-81c0-f5f25a247f02' place 142823291 at 10.33.0.6\n\
+                 2026-12-11T08:10:21.414Z,401.4,def,7 [FLog::Network] UDMUX Address = 128.116.86.33, Port = 56007 | RCC Server Address = 10.33.0.6, Port = 56007\n\
+                 2026-12-11T08:10:21.420Z,401.4,def,6 [FLog::NetworkClient] Connection accepted from 128.116.86.33|56007\n"
+                    .as_bytes(),
+            )
+            .unwrap();
+        }
+        let mut found = false;
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(250));
+            if !seen.lock().unwrap().is_empty() {
+                found = true;
+                break;
+            }
+        }
+        cancel.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+        assert!(found, "live join after adoption should emit");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one live emit: {seen:?}");
+        assert_eq!(seen[0].job_id, "e918b0c6-befc-47b4-81c0-f5f25a247f02");
     }
 
     #[test]

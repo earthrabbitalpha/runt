@@ -3,7 +3,7 @@
 //! running binary with the published one. The check is best effort: callers
 //! surface it in a menu and must survive the host being offline.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// overridable with `RUNT_UPDATE_SERVER`/`RUNT_UPDATE_REPO` for mirrors
 /// speaking the same API shape.
 pub const DEFAULT_SERVER: &str = "https://api.github.com";
-pub const DEFAULT_REPO: &str = "pettytheftcars/runt";
+pub const DEFAULT_REPO: &str = "earthrabbitalpha/runt";
 
 /// Bounds the background check so a menu never waits on the network for long.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -153,12 +153,27 @@ pub fn asset_name() -> String {
     format!("runt-linux-{arch}")
 }
 
+/// The published AppImage asset for this machine.
+pub fn appimage_asset_name() -> String {
+    format!("{}.AppImage", asset_name())
+}
+
+/// Resolves the running AppImage file when Runt is running from one.
+fn running_appimage() -> Option<PathBuf> {
+    let path = PathBuf::from(crate::config::appimage_path()?);
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
 /// Download the newest release's binary for this architecture, verify it
 /// against the release `SHA256SUMS`, and replace the running executable
 /// atomically. The new version takes effect on restart.
 pub fn self_update(u: &dyn crate::ui::Ui) -> Result<()> {
     let release = latest()?;
-    let asset = asset_name();
+    let appimage = running_appimage();
+    let (asset, target) = match &appimage {
+        Some(path) => (appimage_asset_name(), path.clone()),
+        None => (asset_name(), self_path()?),
+    };
     let asset_url = release
         .urls
         .get(&asset)
@@ -208,7 +223,6 @@ pub fn self_update(u: &dyn crate::ui::Ui) -> Result<()> {
     }
     set_executable(&binary)?;
 
-    let target = self_path()?;
     let dir = target
         .parent()
         .ok_or_else(|| anyhow!("running executable has no parent directory"))?
@@ -411,6 +425,7 @@ mod tests {
             "aarch64" => assert_eq!(name, "runt-linux-arm64"),
             _ => {}
         }
+        assert_eq!(appimage_asset_name(), format!("{name}.AppImage"));
     }
 
     #[test]
@@ -441,7 +456,10 @@ mod tests {
 
     #[test]
     fn test_path_escape() {
-        assert_eq!(path_escape("pettytheftcars/runt"), "pettytheftcars%2Frunt");
+        assert_eq!(
+            path_escape("earthrabbitalpha/runt"),
+            "earthrabbitalpha%2Frunt"
+        );
         assert_eq!(path_escape("owner/repo.name~1"), "owner%2Frepo.name~1");
     }
 }

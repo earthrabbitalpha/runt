@@ -6,7 +6,7 @@
 //! install directory is `$RUNT_DIR` else `~/.local/share/runt`, and the
 //! install marker is `.runt`.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::{Component, Path, PathBuf};
 
 // Default payload locations. The Opiumware payloads are the same files the
@@ -399,6 +399,19 @@ fn rosemary_app_image_url(version: &str) -> String {
     format!(
         "https://github.com/microlift/rosemary/releases/download/v{version}/Rosemary-{version}-x86_64.AppImage"
     )
+}
+
+/// Path of the running AppImage file when Runt is packaged as one. The
+/// AppImage runtime sets `APPIMAGE`; inside the mount `current_exe()` is a
+/// temporary path that does not survive this process.
+pub fn appimage_path() -> Option<String> {
+    let value = std::env::var("APPIMAGE").ok()?;
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
 }
 
 /// AppsDirFor is the /Applications directory inside prefix.
@@ -826,8 +839,8 @@ fn parse_bool(value: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     // Environment-mutating tests must not run concurrently: process env
     // is global. Every test that reads env via from_env* holds this lock.
@@ -835,6 +848,7 @@ mod tests {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     const RUNT_KEYS: &[&str] = &[
+        "APPIMAGE",
         "RUNT_DIR",
         "RUNT_ROSEMARY_VERSION",
         "ROSEMARY_VERSION",
@@ -953,6 +967,17 @@ mod tests {
         assert_eq!(c.prefix_dir, "/tmp/runt-test/prefix");
         assert_eq!(c.apps_dir, "/tmp/runt-test/prefix/root/Applications");
         assert_eq!(c.bin_dir, "/tmp/runt-test/bin");
+    }
+
+    #[test]
+    fn test_appimage_path() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::cleared(RUNT_KEYS);
+        assert_eq!(appimage_path(), None);
+        set_env("APPIMAGE", "/tmp/Runt.AppImage");
+        assert_eq!(appimage_path().as_deref(), Some("/tmp/Runt.AppImage"));
+        set_env("APPIMAGE", "  ");
+        assert_eq!(appimage_path(), None);
     }
 
     #[test]

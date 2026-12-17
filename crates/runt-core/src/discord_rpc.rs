@@ -17,6 +17,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -101,7 +102,7 @@ impl RpcSettings {
 }
 
 /// One game-server sighting, as reported by the server watcher.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct JoinInfo {
     pub place_id: String,
     /// Job (server instance) id, for the join-server button.
@@ -139,6 +140,7 @@ pub enum Command {
     /// profile data for a join.
     ProfileResolved {
         place_id: String,
+        user_id: String,
         game_name: Option<String>,
         universe_id: Option<String>,
         icon_url: Option<String>,
@@ -161,6 +163,23 @@ struct Source {
     started_epoch: u64,
 }
 
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Outcome of applying a [`JoinInfo`] to an existing [`Source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinOutcome {
+    /// Same session (or same game on a new server): the existing
+    /// source was updated in place.
+    Applied { changed: bool, needs_resolve: bool },
+    /// A different game: the caller must replace the source.
+    Replace,
+}
+
 impl Source {
     fn new(join: JoinInfo) -> Self {
         Source {
@@ -171,25 +190,107 @@ impl Source {
             user_name: None,
             display_name: None,
             avatar_url: None,
-            started_epoch: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
+            started_epoch: now_epoch(),
         }
+    }
+
+    /// True when `join` describes the session already being shown:
+    /// the same job id when both sides carry one, otherwise the same
+    /// place on the same server.
+    fn same_session(&self, join: &JoinInfo) -> bool {
+        let cur = &self.join;
+        if !cur.job_id.is_empty() && !join.job_id.is_empty() {
+            cur.job_id == join.job_id && cur.place_id == join.place_id
+        } else {
+            cur.place_id == join.place_id && cur.ip == join.ip
+        }
+    }
+
+    /// Fold a newly reported join into this source. Duplicate joins
+    /// for the session already shown (watcher re-emits, the GUI
+    /// replaying the current server on RPC enable) must not reset
+    /// the elapsed clock, drop the resolved name/artwork, or trigger
+    /// another profile resolution: they only refresh the mutable
+    /// fields (ping, geo, late-arriving ids).
+    fn apply_join(&mut self, join: &JoinInfo) -> JoinOutcome {
+        if self.same_session(join) {
+            let before = self.join.clone();
+            let needs_resolve = !join.user_id.is_empty() && join.user_id != before.user_id;
+            // Non-empty incoming fields win; missing ones keep what
+            // is already known (a replayed join without a user id
+            // must not blank out the avatar resolution).
+            if !join.place_id.is_empty() {
+                self.join.place_id = join.place_id.clone();
+            }
+            if !join.job_id.is_empty() {
+                self.join.job_id = join.job_id.clone();
+            }
+            if !join.user_id.is_empty() {
+                self.join.user_id = join.user_id.clone();
+            }
+            if !join.ip.is_empty() {
+                self.join.ip = join.ip.clone();
+            }
+            if join.city.is_some() {
+                self.join.city = join.city.clone();
+            }
+            if join.country.is_some() {
+                self.join.country = join.country.clone();
+            }
+            if join.ping_ms.is_some() {
+                self.join.ping_ms = join.ping_ms;
+            }
+            return JoinOutcome::Applied {
+                changed: self.join != before,
+                needs_resolve,
+            };
+        }
+        if !join.place_id.is_empty() && join.place_id == self.join.place_id {
+            // Same game, new server (teleport or rejoin with no leave
+            // in between): keep the resolved name/artwork, but the
+            // elapsed clock restarts at the new join.
+            let needs_resolve = join.user_id != self.join.user_id || self.game_name.is_none();
+            self.join = join.clone();
+            self.started_epoch = now_epoch();
+            return JoinOutcome::Applied {
+                changed: true,
+                needs_resolve,
+            };
+        }
+        JoinOutcome::Replace
     }
 }
 
-/// Spawn the RPC service thread. Dropping the returned sender (after any
-/// in-flight resolver threads finish) ends the loop and closes the
-/// socket, which makes Discord clear the presence.
+/// Store a resolved profile field, reporting whether it changed.
+fn set_resolved<T: Clone + PartialEq>(slot: &mut Option<T>, value: Option<T>) -> bool {
+    match value {
+        Some(value) if slot.as_ref() != Some(&value) => {
+            *slot = Some(value);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Spawn the RPC service thread. Dropping the returned sender ends
+/// the loop (after any already-queued commands flush) and closes the
+/// socket, which makes Discord clear the presence. Resolver results
+/// travel on a separate channel: the service thread must never hold
+/// a clone of the returned sender, or disconnect would never be
+/// observed and every disable would leak a thread holding a socket.
 pub fn spawn(cfg: Config) -> Sender<Command> {
     let (tx, rx) = mpsc::channel();
-    let resolver_tx = tx.clone();
-    std::thread::spawn(move || run(cfg, rx, resolver_tx));
+    let (resolver_tx, resolver_rx) = mpsc::channel();
+    std::thread::spawn(move || run(cfg, rx, resolver_rx, resolver_tx));
     tx
 }
 
-fn run(cfg: Config, rx: Receiver<Command>, resolver_tx: Sender<Command>) {
+fn run(
+    cfg: Config,
+    rx: Receiver<Command>,
+    resolver_rx: Receiver<Command>,
+    resolver_tx: Sender<Command>,
+) {
     let mut settings = RpcSettings::default();
     let mut source: Option<Source> = None;
     let mut conn: Option<Conn> = None;
@@ -198,92 +299,138 @@ fn run(cfg: Config, rx: Receiver<Command>, resolver_tx: Sender<Command>) {
     let mut next_connect = Instant::now();
     let mut nonce: u64 = 0;
     let mut last_sent: Option<Instant> = None;
+    // Present only when this process was loader-launched (AppImage);
+    // see `spawn_holder`. Dropped (with its stdin) when the loop
+    // exits, which ends the holder.
+    let mut holder = spawn_holder();
 
     loop {
-        // Drain pending commands.
-        match rx.try_recv() {
-            Ok(Command::SetSettings(new)) => {
-                let was_enabled = settings.enabled;
-                settings = new;
-                if settings.enabled
-                    && connected_id.as_deref() != Some(settings.effective_client_id())
-                {
-                    conn = None;
-                    connected_id = None;
-                    next_connect = Instant::now();
-                }
-                if was_enabled && !settings.enabled {
-                    // Explicit clear before we drop the socket; Discord
-                    // also clears on disconnect, belt and braces.
-                    if let (Some(c), Some(_)) = (&mut conn, &source) {
-                        let _ = send_activity(c, None, &mut nonce);
+        // Drain pending commands (all of them, in order) so bursts
+        // like Join-then-Clear apply in one pass instead of one
+        // command per poll cycle. Disconnect is only acted on after
+        // every queued command has been applied, so a Clear sent
+        // right before the sender drops still flushes below.
+        let mut shutdown = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Command::SetSettings(new)) => {
+                    let was_enabled = settings.enabled;
+                    let changed = new != settings;
+                    settings = new;
+                    if settings.enabled
+                        && connected_id.as_deref() != Some(settings.effective_client_id())
+                    {
+                        conn = None;
+                        connected_id = None;
+                        next_connect = Instant::now();
                     }
-                    conn = None;
-                    connected_id = None;
-                }
-                dirty = true;
-            }
-            Ok(Command::Join(join)) => {
-                let place_id = join.place_id.clone();
-                let user_id = join.user_id.clone();
-                source = Some(Source::new(join));
-                dirty = true;
-                if !place_id.is_empty() || !user_id.is_empty() {
-                    let tx = resolver_tx.clone();
-                    let cfg = cfg.clone();
-                    std::thread::spawn(move || {
-                        let resolved = resolve_profile(&cfg, &place_id, &user_id);
-                        let _ = tx.send(Command::ProfileResolved {
-                            place_id: place_id.clone(),
-                            game_name: resolved.game_name,
-                            universe_id: resolved.universe_id,
-                            icon_url: resolved.icon_url,
-                            user_name: resolved.user_name,
-                            display_name: resolved.display_name,
-                            avatar_url: resolved.avatar_url,
-                        });
-                    });
-                }
-            }
-            Ok(Command::Clear) => {
-                source = None;
-                dirty = true;
-            }
-            Ok(Command::ProfileResolved {
-                place_id,
-                game_name,
-                universe_id,
-                icon_url,
-                user_name,
-                display_name,
-                avatar_url,
-            }) => {
-                if let Some(source) = &mut source {
-                    if source.join.place_id == place_id {
-                        if game_name.is_some() {
-                            source.game_name = game_name;
+                    if was_enabled && !settings.enabled {
+                        // Explicit clear before we drop the socket; Discord
+                        // also clears on disconnect, belt and braces.
+                        if let (Some(c), Some(_)) = (&mut conn, &source) {
+                            let _ = send_activity(c, None, &mut nonce, holder_pid(&holder));
                         }
-                        if universe_id.is_some() {
-                            source.universe_id = universe_id;
-                        }
-                        if icon_url.is_some() {
-                            source.icon_url = icon_url;
-                        }
-                        if user_name.is_some() {
-                            source.user_name = user_name;
-                        }
-                        if display_name.is_some() {
-                            source.display_name = display_name;
-                        }
-                        if avatar_url.is_some() {
-                            source.avatar_url = avatar_url;
-                        }
+                        conn = None;
+                        connected_id = None;
+                    }
+                    if changed {
                         dirty = true;
                     }
                 }
+                Ok(Command::Join(join)) => {
+                    let place_id = join.place_id.clone();
+                    let user_id = join.user_id.clone();
+                    // Fold into the current source when it is the same
+                    // session (or the same game on a new server); only a
+                    // different game replaces it wholesale. This keeps
+                    // duplicate joins from resetting the elapsed clock,
+                    // flashing the fallback name, and re-resolving the
+                    // profile over HTTP.
+                    let outcome = match &mut source {
+                        Some(cur) => Some(cur.apply_join(&join)),
+                        None => None,
+                    };
+                    let (changed, needs_resolve) = match outcome {
+                        Some(JoinOutcome::Applied {
+                            changed,
+                            needs_resolve,
+                        }) => (changed, needs_resolve),
+                        _ => {
+                            source = Some(Source::new(join));
+                            (true, true)
+                        }
+                    };
+                    if changed {
+                        dirty = true;
+                    }
+                    if needs_resolve && (!place_id.is_empty() || !user_id.is_empty()) {
+                        let tx = resolver_tx.clone();
+                        let cfg = cfg.clone();
+                        std::thread::spawn(move || {
+                            let resolved = resolve_profile(&cfg, &place_id, &user_id);
+                            let _ = tx.send(Command::ProfileResolved {
+                                place_id: place_id.clone(),
+                                user_id: user_id.clone(),
+                                game_name: resolved.game_name,
+                                universe_id: resolved.universe_id,
+                                icon_url: resolved.icon_url,
+                                user_name: resolved.user_name,
+                                display_name: resolved.display_name,
+                                avatar_url: resolved.avatar_url,
+                            });
+                        });
+                    }
+                }
+                Ok(Command::Clear) => {
+                    source = None;
+                    dirty = true;
+                }
+                Ok(Command::ProfileResolved { .. }) => {
+                    // Resolver results arrive on the resolver channel
+                    // (drained below); none are sent here any more.
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    shutdown = true;
+                    break;
+                }
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => break,
+        }
+
+        // Drain resolver results. A result only applies to the join
+        // it was resolved for (place + user), and only marks the
+        // activity dirty when it actually changes a displayed field.
+        loop {
+            match resolver_rx.try_recv() {
+                Ok(Command::ProfileResolved {
+                    place_id,
+                    user_id,
+                    game_name,
+                    universe_id,
+                    icon_url,
+                    user_name,
+                    display_name,
+                    avatar_url,
+                }) => {
+                    if let Some(source) = &mut source {
+                        if source.join.place_id == place_id
+                            && (user_id.is_empty() || source.join.user_id == user_id)
+                        {
+                            let mut changed = set_resolved(&mut source.game_name, game_name);
+                            changed |= set_resolved(&mut source.universe_id, universe_id);
+                            changed |= set_resolved(&mut source.icon_url, icon_url);
+                            changed |= set_resolved(&mut source.user_name, user_name);
+                            changed |= set_resolved(&mut source.display_name, display_name);
+                            changed |= set_resolved(&mut source.avatar_url, avatar_url);
+                            if changed {
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
 
         // (Re)connect when enabled and due.
@@ -310,6 +457,17 @@ fn run(cfg: Config, rx: Receiver<Command>, resolver_tx: Sender<Command>) {
             }
         }
 
+        // Reap a dead holder (e.g. it could not start under the
+        // system loader on a mismatched-glibc host) and fall back
+        // to our own pid from here on.
+        let holder_dead = match &mut holder {
+            Some((child, _)) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => false,
+        };
+        if holder_dead {
+            holder = None;
+        }
+
         // Templates using {elapsed} go stale; re-render about once a
         // minute (well inside Discord's presence update limits).
         if source.is_some()
@@ -324,8 +482,9 @@ fn run(cfg: Config, rx: Receiver<Command>, resolver_tx: Sender<Command>) {
             let activity = source.as_ref().map(|s| build_activity(&settings, s));
             match send_activity(
                 conn.as_mut().expect("checked above"),
-                activity.as_ref(),
+                sendable(activity.as_ref()),
                 &mut nonce,
+                holder_pid(&holder),
             ) {
                 Ok(()) => {
                     dirty = false;
@@ -342,6 +501,9 @@ fn run(cfg: Config, rx: Receiver<Command>, resolver_tx: Sender<Command>) {
             dirty = false;
         }
 
+        if shutdown {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -442,52 +604,76 @@ fn render_template(template: &str, source: &Source, settings: &RpcSettings) -> S
         Some(ms) => format!("~{ms} ms"),
         None => String::new(),
     };
-    let now_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let rendered = template
-        .replace(
-            "{game}",
+    let values: Vec<(&str, String)> = vec![
+        (
+            "game",
             source
                 .game_name
                 .as_deref()
                 .filter(|name| !name.trim().is_empty())
-                .unwrap_or("Roblox"),
-        )
-        .replace("{place_id}", &source.join.place_id)
-        .replace("{place}", &source.join.place_id)
-        .replace("{job_id}", &source.join.job_id)
-        .replace("{job}", &source.join.job_id)
-        .replace("{title}", TITLE)
-        .replace("{platform}", "Linux")
-        .replace("{app_id}", settings.effective_client_id())
-        .replace("{client_id}", settings.effective_client_id())
-        .replace("{icon}", source.icon_url.as_deref().unwrap_or(""))
-        .replace("{game_icon}", source.icon_url.as_deref().unwrap_or(""))
-        .replace("{avatar}", source.avatar_url.as_deref().unwrap_or(""))
-        .replace("{user_avatar}", source.avatar_url.as_deref().unwrap_or(""))
-        .replace("{universe_id}", source.universe_id.as_deref().unwrap_or(""))
-        .replace("{location}", &source.join.location())
-        .replace("{city}", source.join.city.as_deref().unwrap_or(""))
-        .replace("{country}", source.join.country.as_deref().unwrap_or(""))
-        .replace("{ping}", &ping)
-        .replace("{server}", &source.join.ip)
-        .replace("{ip}", &source.join.ip)
-        .replace("{user_id}", &source.join.user_id)
-        .replace("{username}", source.user_name.as_deref().unwrap_or(""))
-        .replace(
-            "{display_name}",
+                .unwrap_or("Roblox")
+                .to_string(),
+        ),
+        ("place_id", source.join.place_id.clone()),
+        ("place", source.join.place_id.clone()),
+        ("job_id", source.join.job_id.clone()),
+        ("job", source.join.job_id.clone()),
+        ("title", TITLE.to_string()),
+        ("platform", "Linux".to_string()),
+        ("app_id", settings.effective_client_id().to_string()),
+        ("client_id", settings.effective_client_id().to_string()),
+        ("icon", source.icon_url.clone().unwrap_or_default()),
+        ("game_icon", source.icon_url.clone().unwrap_or_default()),
+        ("avatar", source.avatar_url.clone().unwrap_or_default()),
+        ("user_avatar", source.avatar_url.clone().unwrap_or_default()),
+        (
+            "universe_id",
+            source.universe_id.clone().unwrap_or_default(),
+        ),
+        ("location", source.join.location()),
+        ("city", source.join.city.clone().unwrap_or_default()),
+        ("country", source.join.country.clone().unwrap_or_default()),
+        ("ping", ping),
+        ("server", source.join.ip.clone()),
+        ("ip", source.join.ip.clone()),
+        ("user_id", source.join.user_id.clone()),
+        ("username", source.user_name.clone().unwrap_or_default()),
+        (
+            "display_name",
             source
                 .display_name
                 .as_deref()
                 .or(source.user_name.as_deref())
-                .unwrap_or(""),
-        )
-        .replace(
-            "{elapsed}",
-            &format_elapsed(source.started_epoch, now_epoch),
-        );
+                .unwrap_or("")
+                .to_string(),
+        ),
+        ("elapsed", format_elapsed(source.started_epoch, now_epoch())),
+    ];
+    // Single pass: substituted values are never re-scanned, so a
+    // game or user name containing e.g. "{ping}" cannot inject
+    // further placeholders. Unknown placeholders pass through.
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rendered.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('}') {
+            Some(end) => {
+                let key = &after[..end];
+                match values.iter().find(|(name, _)| *name == key) {
+                    Some((_, value)) => rendered.push_str(value),
+                    None => rendered.push_str(&rest[..start + end + 2]),
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                rendered.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
+        }
+    }
+    rendered.push_str(rest);
     let mut out = String::with_capacity(rendered.len());
     let mut last_was_space = false;
     for ch in rendered.chars() {
@@ -501,9 +687,26 @@ fn render_template(template: &str, source: &Source, settings: &RpcSettings) -> S
             last_was_space = false;
         }
     }
-    out.trim()
-        .trim_end_matches([' ', '-', '—', '·', ',', ':'])
+    out.trim_matches([' ', '-', '—', '·', ',', ':'])
         .trim()
+        .to_string()
+}
+
+/// Discord caps activity text fields at 128 bytes; anything longer
+/// (a long game name, a template with job/server ids) gets the
+/// activity rejected, so truncate on a char boundary instead.
+const MAX_TEXT_BYTES: usize = 128;
+
+fn clamp_text(text: &str) -> String {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_TEXT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end]
+        .trim_end_matches([' ', '-', '—', '·', ',', ':'])
         .to_string()
 }
 
@@ -512,11 +715,17 @@ fn build_activity(settings: &RpcSettings, source: &Source) -> serde_json::Value 
     let mut activity = serde_json::Map::new();
     let details = render_template(&settings.details, source, settings);
     if !details.is_empty() {
-        activity.insert("details".to_string(), serde_json::Value::String(details));
+        activity.insert(
+            "details".to_string(),
+            serde_json::Value::String(clamp_text(&details)),
+        );
     }
     let state = render_template(&settings.state, source, settings);
     if !state.is_empty() {
-        activity.insert("state".to_string(), serde_json::Value::String(state));
+        activity.insert(
+            "state".to_string(),
+            serde_json::Value::String(clamp_text(&state)),
+        );
     }
     if settings.show_elapsed && source.started_epoch > 0 {
         activity.insert(
@@ -537,7 +746,7 @@ fn build_activity(settings: &RpcSettings, source: &Source) -> serde_json::Value 
             if let Some(name) = source.game_name.as_deref().filter(|n| !n.trim().is_empty()) {
                 assets.insert(
                     "large_text".to_string(),
-                    serde_json::Value::String(name.to_string()),
+                    serde_json::Value::String(clamp_text(name)),
                 );
             }
         }
@@ -557,7 +766,10 @@ fn build_activity(settings: &RpcSettings, source: &Source) -> serde_json::Value 
                 (None, None) => None,
             };
             if let Some(hover) = hover {
-                assets.insert("small_text".to_string(), serde_json::Value::String(hover));
+                assets.insert(
+                    "small_text".to_string(),
+                    serde_json::Value::String(clamp_text(&hover)),
+                );
             }
         }
     }
@@ -589,16 +801,77 @@ fn build_activity(settings: &RpcSettings, source: &Source) -> serde_json::Value 
     serde_json::Value::Object(activity)
 }
 
+/// An activity with nothing to show (both templates render empty
+/// and every extra is off) goes out as no activity at all; Discord
+/// would otherwise show a bare presence with just the app name.
+fn sendable(activity: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    activity.filter(|a| !a.as_object().is_some_and(|m| m.is_empty()))
+}
+
+/// The real GUI binary to exec a holder child from, when this
+/// process itself was started through the dynamic linker (the
+/// AppImage `AppRun` execs `ld-linux --library-path … runt` for
+/// glibc matching, which makes `/proc/self/exe` the loader).
+/// Discord's Linux client derives the displayed activity name
+/// from the reported pid's executable, so a loader-launched GUI
+/// shows up as "ld-linux-x86-64.so.2" instead of the app name.
+/// Returns the binary path from the loader's command line.
+fn holder_target(exe: &std::path::Path, cmdline: &[String]) -> Option<PathBuf> {
+    if !exe.file_name()?.to_str()?.starts_with("ld-linux") {
+        return None;
+    }
+    let i = cmdline.iter().position(|a| a == "--library-path")?;
+    let target = PathBuf::from(cmdline.get(i + 2)?);
+    target.is_file().then_some(target)
+}
+
+/// Spawn the holder child (see `holder_target`): the same binary
+/// re-exec'd by its real path with `RUNT_RPC_HOLDER=1`, where
+/// `main` parks reading stdin until EOF. Its `/proc/<pid>/exe`
+/// basename is the binary's own name, so Discord names the
+/// presence after it rather than after the loader. The holder
+/// exits when the returned stdin handle drops (service exit) or
+/// when this process dies and the pipe closes.
+fn spawn_holder() -> Option<(Child, ChildStdin)> {
+    let exe = std::env::current_exe().ok()?;
+    let raw = std::fs::read("/proc/self/cmdline").ok()?;
+    let parts: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let target = holder_target(&exe, &parts)?;
+    let mut child = std::process::Command::new(&target)
+        .env("RUNT_RPC_HOLDER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdin = child.stdin.take()?;
+    Some((child, stdin))
+}
+
+/// Pid to report in SET_ACTIVITY: the holder child's when one is
+/// running, otherwise this process's.
+fn holder_pid(holder: &Option<(Child, ChildStdin)>) -> i32 {
+    match holder {
+        Some((child, _)) => child.id() as i32,
+        None => std::process::id() as i32,
+    }
+}
+
 fn send_activity(
     conn: &mut Conn,
     activity: Option<&serde_json::Value>,
     nonce: &mut u64,
+    pid: i32,
 ) -> io::Result<()> {
     *nonce += 1;
     let payload = serde_json::json!({
         "cmd": "SET_ACTIVITY",
         "args": {
-            "pid": std::process::id(),
+            "pid": pid,
             "activity": activity,
         },
         "nonce": nonce.to_string(),
@@ -623,6 +896,14 @@ fn candidate_paths() -> Vec<PathBuf> {
             push_family(runtime.join("app/com.discordapp.Discord"));
         }
     }
+    // Discord itself resolves these after XDG_RUNTIME_DIR.
+    for var in ["TMPDIR", "TMP", "TEMP"] {
+        if let Ok(dir) = std::env::var(var) {
+            if !dir.is_empty() {
+                push_family(PathBuf::from(dir));
+            }
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
             push_family(PathBuf::from(home).join(".config/discord"));
@@ -638,25 +919,33 @@ fn connect(settings: &RpcSettings) -> io::Result<Conn> {
         if !path.exists() {
             continue;
         }
-        match UnixStream::connect(&path) {
-            Ok(stream) => {
-                let mut conn = Conn::new(stream)?;
-                let handshake = serde_json::json!({
-                    "v": 1,
-                    "client_id": settings.effective_client_id(),
-                });
-                conn.write_frame(
-                    OP_HANDSHAKE,
-                    &serde_json::to_vec(&handshake).map_err(io::Error::other)?,
-                )?;
-                conn.wait_ready()?;
-                return Ok(conn);
-            }
+        match try_connect(&path, settings) {
+            Ok(conn) => return Ok(conn),
             Err(e) => last_err = Some(e),
         }
     }
     Err(last_err
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no discord-ipc socket")))
+}
+
+/// Connect to one candidate socket and complete the handshake. Any
+/// failure (refused, closed mid-handshake, timeout) only disqualifies
+/// this candidate; `connect` moves on to the next instead of giving
+/// up, so a stale or broken `discord-ipc-0` cannot shadow a working
+/// socket on a later slot.
+fn try_connect(path: &std::path::Path, settings: &RpcSettings) -> io::Result<Conn> {
+    let stream = UnixStream::connect(path)?;
+    let mut conn = Conn::new(stream)?;
+    let handshake = serde_json::json!({
+        "v": 1,
+        "client_id": settings.effective_client_id(),
+    });
+    conn.write_frame(
+        OP_HANDSHAKE,
+        &serde_json::to_vec(&handshake).map_err(io::Error::other)?,
+    )?;
+    conn.wait_ready()?;
+    Ok(conn)
 }
 
 /// One Discord IPC connection with its partial-frame buffer.
@@ -773,16 +1062,25 @@ impl Conn {
         }
     }
 
-    /// Answer one inbound ping, if any frame is available.
+    /// Answer any inbound pings, draining every frame already
+    /// available (bounded, so a peer flooding frames cannot starve
+    /// the send path). Other frames are consumed and ignored: the
+    /// only responses we act on are pings and close.
     fn poll(&mut self) -> io::Result<()> {
-        match self.next_frame()? {
-            Some((OP_PING, payload)) => self.write_frame(OP_PONG, &payload),
-            Some((OP_CLOSE, _)) => Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "discord ipc closed",
-            )),
-            _ => Ok(()),
+        for _ in 0..64 {
+            match self.next_frame()? {
+                Some((OP_PING, payload)) => self.write_frame(OP_PONG, &payload)?,
+                Some((OP_CLOSE, _)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "discord ipc closed",
+                    ));
+                }
+                Some(_) => continue,
+                None => return Ok(()),
+            }
         }
+        Ok(())
     }
 }
 
@@ -790,6 +1088,39 @@ impl Conn {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    /// Serializes tests that swap `XDG_RUNTIME_DIR`/`TMPDIR`: the
+    /// service thread reads them when connecting, so two such tests
+    /// running in parallel would connect to each other's fake socket
+    /// (and block forever on accept/read).
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Accept one service connection, failing the test after a
+    /// deadline instead of blocking forever.
+    fn accept_with_deadline(listener: &UnixListener) -> UnixStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for the RPC service to connect"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        }
+    }
 
     fn source(game_name: Option<&str>) -> Source {
         Source {
@@ -905,12 +1236,19 @@ mod tests {
         );
         assert_eq!(buttons[1]["label"], "See game page");
         assert_eq!(buttons[1]["url"], "https://www.roblox.com/games/142823291");
-        assert!(activity["details"]
-            .as_str()
-            .unwrap()
-            .starts_with("Murder Mystery 2 as Builderman (@builderman) "));
+        assert!(
+            activity["details"]
+                .as_str()
+                .unwrap()
+                .starts_with("Murder Mystery 2 as Builderman (@builderman) ")
+        );
 
         // Remaining variables render from the same source/settings.
+        // Short stand-ins for the URLs keep the dump inside Discord's
+        // 128-byte text limit (asserted separately below).
+        let mut src = src.clone();
+        src.icon_url = Some("icon".to_string());
+        src.avatar_url = Some("avatar".to_string());
         let settings = RpcSettings {
             details: "{title}|{platform}|{app_id}|{client_id}|{city}|{country}|{icon}|{avatar}"
                 .to_string(),
@@ -919,7 +1257,7 @@ mod tests {
         let activity = build_activity(&settings, &src);
         assert_eq!(
             activity["details"],
-            "Roblox on Linux, with Runt|Linux|363445589247131668|363445589247131668|Amsterdam|Netherlands|https://tr.rbxcdn.com/icon.png|https://tr.rbxcdn.com/avatar.png"
+            "Roblox on Linux, with Runt|Linux|363445589247131668|363445589247131668|Amsterdam|Netherlands|icon|avatar"
         );
 
         // Toggles off: no assets, no buttons. No job id: game-page only.
@@ -940,6 +1278,38 @@ mod tests {
     }
 
     #[test]
+    fn holder_target_only_for_loader_launched_processes() {
+        let loader = std::path::Path::new("/mnt/usr/lib/ld-linux-x86-64.so.2");
+        let target = std::env::current_exe().unwrap();
+        let cmdline: Vec<String> = vec![
+            "/mnt/usr/lib/ld-linux-x86-64.so.2".to_string(),
+            "--library-path".to_string(),
+            "/mnt/usr/lib".to_string(),
+            target.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(holder_target(loader, &cmdline), Some(target.clone()));
+        // Normal launch (exe is the binary itself): no holder needed.
+        assert_eq!(holder_target(&target, &cmdline), None);
+        // Loader launch without a --library-path target: no holder.
+        assert_eq!(
+            holder_target(loader, &["ld-linux-x86-64.so.2".to_string()]),
+            None
+        );
+        assert_eq!(
+            holder_target(
+                loader,
+                &[
+                    "ld-linux-x86-64.so.2".to_string(),
+                    "--library-path".to_string(),
+                    "/nonexistent/lib".to_string(),
+                    "/nonexistent/runt".to_string(),
+                ]
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn format_elapsed_variants() {
         assert_eq!(format_elapsed(1000, 1000), "0s");
         assert_eq!(format_elapsed(1000, 1045), "45s");
@@ -952,22 +1322,36 @@ mod tests {
 
     #[test]
     fn candidate_paths_prefer_runtime_dir() {
+        let _env = env_guard();
         let dir = std::env::temp_dir().join(format!("runt-discord-test-{}", std::process::id()));
         let old = std::env::var_os("XDG_RUNTIME_DIR");
-        // SAFETY: test-local XDG_RUNTIME_DIR swap, restored below.
-        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+        let old_tmpdir = std::env::var_os("TMPDIR");
+        let tmpdir = dir.join("tmpdir");
+        // SAFETY: test-local env swaps, restored below.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            std::env::set_var("TMPDIR", &tmpdir);
+        }
         let paths = candidate_paths();
         std::fs::remove_dir_all(&dir).ok();
-        // SAFETY: restoring the value saved above.
+        // SAFETY: restoring the values saved above.
         unsafe {
             match old {
                 Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
                 None => std::env::remove_var("XDG_RUNTIME_DIR"),
             }
+            match old_tmpdir {
+                Some(v) => std::env::set_var("TMPDIR", v),
+                None => std::env::remove_var("TMPDIR"),
+            }
         }
         assert_eq!(paths[0], dir.join("discord-ipc-0"));
         assert!(paths.contains(&dir.join("app/com.discordapp.Discord/discord-ipc-0")));
+        assert!(paths.contains(&tmpdir.join("discord-ipc-0")));
         assert!(paths.contains(&PathBuf::from("/tmp/discord-ipc-9")));
+        let pos = |p: &PathBuf| paths.iter().position(|x| x == p).unwrap();
+        assert!(pos(&dir.join("discord-ipc-0")) < pos(&tmpdir.join("discord-ipc-0")));
+        assert!(pos(&tmpdir.join("discord-ipc-0")) < pos(&PathBuf::from("/tmp/discord-ipc-0")));
     }
 
     fn read_frame(stream: &mut UnixStream) -> (u32, Vec<u8>) {
@@ -988,8 +1372,290 @@ mod tests {
         stream.write_all(&frame).unwrap();
     }
 
+    fn try_read_frame(stream: &mut UnixStream) -> io::Result<(u32, Vec<u8>)> {
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header)?;
+        let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload)?;
+        Ok((opcode, payload))
+    }
+
+    #[test]
+    fn service_thread_exits_when_sender_dropped() {
+        let _env = env_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "runt-discord-exit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("discord-ipc-0")).unwrap();
+
+        let old_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        // SAFETY: test-local XDG_RUNTIME_DIR swap, restored below.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+
+        let tx = spawn(Config::default());
+        tx.send(Command::SetSettings(RpcSettings {
+            enabled: true,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let mut stream = accept_with_deadline(&listener);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (opcode, _) = read_frame(&mut stream);
+        assert_eq!(opcode, OP_HANDSHAKE);
+        write_frame(
+            &mut stream,
+            OP_FRAME,
+            br#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#,
+        );
+
+        // Dropping the only GUI sender must end the service thread,
+        // which closes the socket (EOF here). Regression test: the
+        // service used to hold a clone of its own sender for resolver
+        // threads on the *same* channel, so disconnect was never
+        // observed and every disable leaked a thread + socket.
+        drop(tx);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut saw_eof = false;
+        for _ in 0..100 {
+            match try_read_frame(&mut stream) {
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    saw_eof = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        // SAFETY: restoring the value saved above.
+        unsafe {
+            match old_runtime {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            saw_eof,
+            "service thread did not exit after the sender was dropped"
+        );
+    }
+
+    #[test]
+    fn apply_join_same_session_preserves_clock_and_profile() {
+        let mut src = source(Some("MM2"));
+        src.started_epoch = 111;
+        // Identical replay (e.g. the GUI re-sending the current server
+        // when RPC is enabled mid-game): a no-op that must not reset
+        // the elapsed clock or re-trigger resolution.
+        let same = src.join.clone();
+        assert_eq!(
+            src.apply_join(&same),
+            JoinOutcome::Applied {
+                changed: false,
+                needs_resolve: false
+            }
+        );
+        assert_eq!(src.started_epoch, 111);
+        // A fresher ping on the same job applies in place.
+        let mut join = src.join.clone();
+        join.ping_ms = Some(99);
+        assert_eq!(
+            src.apply_join(&join),
+            JoinOutcome::Applied {
+                changed: true,
+                needs_resolve: false
+            }
+        );
+        assert_eq!(src.join.ping_ms, Some(99));
+        assert_eq!(src.started_epoch, 111);
+        assert_eq!(src.game_name.as_deref(), Some("MM2"));
+        // A user id arriving late triggers (only) user resolution.
+        let mut src = source(Some("MM2"));
+        src.join.user_id = String::new();
+        let mut join = src.join.clone();
+        join.user_id = "777".to_string();
+        assert_eq!(
+            src.apply_join(&join),
+            JoinOutcome::Applied {
+                changed: true,
+                needs_resolve: true
+            }
+        );
+    }
+
+    #[test]
+    fn apply_join_new_job_same_place_keeps_profile_resets_clock() {
+        let mut src = source(Some("MM2"));
+        src.started_epoch = 111;
+        let mut join = src.join.clone();
+        join.job_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string();
+        assert_eq!(
+            src.apply_join(&join),
+            JoinOutcome::Applied {
+                changed: true,
+                needs_resolve: false
+            }
+        );
+        assert_ne!(src.started_epoch, 111);
+        assert_eq!(src.game_name.as_deref(), Some("MM2"));
+        // A different place replaces the source entirely.
+        let mut join = src.join.clone();
+        join.place_id = "999".to_string();
+        join.job_id = "other-job".to_string();
+        assert_eq!(src.apply_join(&join), JoinOutcome::Replace);
+    }
+
+    #[test]
+    fn build_activity_clamps_long_text_and_omits_empty_activity() {
+        let settings = RpcSettings {
+            details: "{game}".to_string(),
+            state: "{game}".to_string(),
+            ..Default::default()
+        };
+        let activity = build_activity(&settings, &source(Some(&"g".repeat(200))));
+        assert!(activity["details"].as_str().unwrap().len() <= MAX_TEXT_BYTES);
+        assert!(activity["state"].as_str().unwrap().len() <= MAX_TEXT_BYTES);
+        // Multibyte names truncate on a char boundary, within the cap.
+        let activity = build_activity(&settings, &source(Some(&"\u{00e9}".repeat(100))));
+        let details = activity["details"].as_str().unwrap();
+        assert!(details.len() <= MAX_TEXT_BYTES);
+        assert!(!details.is_empty());
+
+        // Everything off + empty templates: nothing sendable.
+        let settings = RpcSettings {
+            details: String::new(),
+            state: String::new(),
+            show_elapsed: false,
+            show_game_icon: false,
+            show_buttons: false,
+            ..Default::default()
+        };
+        let activity = build_activity(&settings, &source(Some("MM2")));
+        assert!(activity.as_object().unwrap().is_empty());
+        assert!(sendable(Some(&activity)).is_none());
+    }
+
+    #[test]
+    fn template_values_are_not_rescanned_and_leading_separator_trimmed() {
+        let settings = RpcSettings {
+            details: "{game}".to_string(),
+            state: "{location} \u{2014} {game}".to_string(),
+            ..Default::default()
+        };
+        let mut src = source(Some("{ping}"));
+        src.join.city = None;
+        src.join.country = None;
+        let activity = build_activity(&settings, &src);
+        // The game name literally contains "{ping}": it must not be
+        // substituted with the ping value, and the separator left
+        // dangling by the empty location is trimmed from the front.
+        assert_eq!(activity["details"], "{ping}");
+        assert_eq!(activity["state"], "{ping}");
+    }
+
+    #[test]
+    fn poll_answers_all_buffered_pings() {
+        let (conn_stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write_frame(&mut peer, OP_PING, b"one");
+        write_frame(&mut peer, OP_PING, b"two");
+        let mut conn = Conn::new(conn_stream).unwrap();
+        conn.poll().unwrap();
+        let (opcode, payload) = read_frame(&mut peer);
+        assert_eq!(opcode, OP_PONG);
+        assert_eq!(payload, b"one");
+        let (opcode, payload) = read_frame(&mut peer);
+        assert_eq!(opcode, OP_PONG);
+        assert_eq!(payload, b"two");
+    }
+
+    #[test]
+    fn connect_falls_back_when_first_socket_fails_handshake() {
+        let _env = env_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "runt-discord-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // discord-ipc-0: a broken peer that accepts then drops.
+        let bad = UnixListener::bind(dir.join("discord-ipc-0")).unwrap();
+        std::thread::spawn(move || {
+            loop {
+                match bad.accept() {
+                    Ok((stream, _)) => drop(stream),
+                    Err(_) => break,
+                }
+            }
+        });
+        // discord-ipc-1: the working fake Discord.
+        let good = UnixListener::bind(dir.join("discord-ipc-1")).unwrap();
+
+        let old_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        // SAFETY: test-local XDG_RUNTIME_DIR swap, restored below.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+
+        let tx = spawn(Config::default());
+        tx.send(Command::SetSettings(RpcSettings {
+            enabled: true,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        let mut stream = accept_with_deadline(&good);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (opcode, _) = read_frame(&mut stream);
+        assert_eq!(opcode, OP_HANDSHAKE);
+        write_frame(
+            &mut stream,
+            OP_FRAME,
+            br#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#,
+        );
+        // Enabled with no join yet: the first activity is null.
+        let (opcode, payload) = read_frame(&mut stream);
+        assert_eq!(opcode, OP_FRAME);
+        let frame: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(frame["cmd"], "SET_ACTIVITY");
+        assert!(frame["args"]["activity"].is_null());
+
+        drop(tx);
+        // SAFETY: restoring the value saved above.
+        unsafe {
+            match old_runtime {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn service_sends_handshake_and_activity_to_fake_discord() {
+        let _env = env_guard();
         let dir = std::env::temp_dir().join(format!(
             "runt-discord-svc-{}-{}",
             std::process::id(),
@@ -1000,7 +1666,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("discord-ipc-0")).unwrap();
-        listener.set_nonblocking(false).unwrap();
 
         // Seed the game cache so resolution never touches the network.
         let install = dir.join("install");
@@ -1042,7 +1707,7 @@ mod tests {
 
         // Fake Discord: handshake, READY, then require an activity
         // naming the resolved game.
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_with_deadline(&listener);
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -1068,6 +1733,12 @@ mod tests {
             if activity["details"] == "Roblox on Linux, with Runt — Test Game" {
                 assert_eq!(activity["state"], "Amsterdam, Netherlands");
                 assert!(activity["timestamps"]["start"].as_u64().is_some());
+                // No holder child in tests (not loader-launched):
+                // the reported pid is this process's.
+                assert_eq!(
+                    frame["args"]["pid"].as_u64(),
+                    Some(std::process::id() as u64)
+                );
                 seen_details = Some("Roblox on Linux, with Runt — Test Game".to_string());
                 write_frame(&mut stream, OP_FRAME, &payload);
                 break;

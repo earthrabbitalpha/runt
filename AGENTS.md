@@ -20,7 +20,7 @@ This is an educational project. Its intended use is own/authorized games,
 and its stated position is that anti-cheat belongs server-side. Keep that
 framing in user-facing text; do not present it as a cheating tool.
 
-Remote: `git@github.com:pettytheftcars/runt.git`.
+Remote: `git@github.com:earthrabbitalpha/runt.git`.
 
 ## Runtime choice: Rosemary, not Darling
 

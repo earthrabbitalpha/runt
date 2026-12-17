@@ -4,6 +4,17 @@ All notable changes to Runt are documented here.
 
 ## Unreleased
 
+### Added
+
+- AppImage packaging (`make appimage`, `scripts/build-appimage.sh`):
+  `dist/runt-linux-amd64.AppImage` bundles the GTK4/libadwaita GUI, its
+  shared libraries, GSettings schemas and gdk-pixbuf loaders, plus the full
+  stock Rosemary build extracted from the pinned upstream AppImage (SHA-256
+  verified). Roblox and executor payloads are still downloaded on install.
+  Runt copies the shipped Rosemary into its install directory on first use,
+  updates from the `.AppImage` release asset when running as an AppImage,
+  and registers `roblox-player:` handlers with the AppImage path.
+
 ### Changed
 
 - Opiumware Roblox pin bumped to 0.749.0.7491426

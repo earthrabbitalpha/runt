@@ -79,10 +79,15 @@ pub fn resolve(
             })
         }
         "bundled" => {
-            warn_missing_libraries(u, &choice.path);
+            let mut installed = String::new();
+            u.step("Preparing bundled Rosemary", &mut || {
+                installed = materialize_bundled(cfg, &choice.path)?;
+                Ok(())
+            })?;
+            warn_missing_libraries(u, &installed);
             u.info(&format!("Using bundled Rosemary {}", cfg.rosemary_version));
             Ok(Resolved {
-                path: choice.path.clone(),
+                path: installed,
                 patched: false,
             })
         }
@@ -155,11 +160,22 @@ pub fn plan(cfg: &crate::config::Config) -> anyhow::Result<Choice> {
 
     if cfg.update_rosemary {
         c.reason = "--update-rosemary forces a fresh download".to_string();
-    } else if is_amd64() && bundled_current(cfg) {
-        c.branch = "bundled".to_string();
-        c.path = join_str(&cfg.bundled_rosemary_dir(), "AppRun");
-        c.reason = format!("bundled Rosemary {}", cfg.rosemary_version);
-        return Ok(c);
+    } else if is_amd64() {
+        if installed_bundled_current(cfg) {
+            c.branch = "bundled".to_string();
+            c.path = join_str(&cfg.bundled_rosemary_dir(), "AppRun");
+            c.reason = format!("bundled Rosemary {}", cfg.rosemary_version);
+            return Ok(c);
+        }
+        if let Some(dir) = shipped_bundled_current(cfg) {
+            c.branch = "bundled".to_string();
+            c.path = join_str(&dir, "AppRun");
+            c.reason = format!(
+                "Rosemary {} bundled with this AppImage",
+                cfg.rosemary_version
+            );
+            return Ok(c);
+        }
     }
 
     if !cfg.update_rosemary {
@@ -250,24 +266,158 @@ fn remember(cfg: &crate::config::Config, path: &str) -> anyhow::Result<()> {
     symlink_path(&target, &installed)
 }
 
-fn bundled_current(cfg: &crate::config::Config) -> bool {
+/// Directory of a stock Rosemary build shipped alongside the Runt
+/// executable (inside an AppImage's `usr/lib/runt/rosemary`, or an extracted
+/// AppDir with the same layout). `RUNT_BUNDLED_ROSEMARY` overrides the
+/// relative lookup for development and tests.
+pub fn shipped_dir() -> Option<String> {
+    let override_dir = std::env::var("RUNT_BUNDLED_ROSEMARY").ok();
+    let exe = std::env::current_exe().ok()?;
+    shipped_dir_from(&exe, override_dir.as_deref())
+}
+
+fn shipped_dir_from(exe: &Path, override_dir: Option<&str>) -> Option<String> {
+    if let Some(dir) = override_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        let path = Path::new(dir);
+        if app_run_exists(path) {
+            return Some(crate::rosemary_runtime::abs_path(&path.to_string_lossy()));
+        }
+    }
+    let exe = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let bin_dir = exe.parent()?;
+    for rel in ["../lib/runt/rosemary", "../share/runt/rosemary"] {
+        let dir = bin_dir.join(rel);
+        if app_run_exists(&dir) {
+            return Some(crate::rosemary_runtime::abs_path(&dir.to_string_lossy()));
+        }
+    }
+    None
+}
+
+fn app_run_exists(dir: &Path) -> bool {
+    match fs::metadata(dir.join("AppRun")) {
+        Ok(info) => !info.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn version_file_matches(path: &str, version: &str) -> bool {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == version,
+        Err(_) => false,
+    }
+}
+
+fn installed_bundled_current(cfg: &crate::config::Config) -> bool {
     if cfg.update_rosemary {
         return false;
     }
-    let app_run = join_str(&cfg.bundled_rosemary_dir(), "AppRun");
-    match fs::metadata(&app_run) {
-        Ok(info) => {
-            if info.is_dir() {
-                return false;
-            }
+    let dir = cfg.bundled_rosemary_dir();
+    app_run_exists(Path::new(&dir))
+        && version_file_matches(&join_str(&dir, ".version"), &cfg.rosemary_version)
+}
+
+fn shipped_bundled_current(cfg: &crate::config::Config) -> Option<String> {
+    if cfg.update_rosemary {
+        return None;
+    }
+    let dir = shipped_dir()?;
+    shipped_bundled_at(&dir, &cfg.rosemary_version)
+}
+
+fn shipped_bundled_at(dir: &str, version: &str) -> Option<String> {
+    if !app_run_exists(Path::new(dir)) {
+        return None;
+    }
+    if !version_file_matches(&join_str(dir, ".version"), version) {
+        return None;
+    }
+    Some(dir.to_string())
+}
+
+/// Copies a shipped bundled Rosemary build into the install directory once,
+/// so generated launchers point at a stable path that outlives the AppImage
+/// mount, and returns that stable AppRun path.
+fn materialize_bundled(cfg: &crate::config::Config, picked: &str) -> anyhow::Result<String> {
+    let dest = cfg.bundled_rosemary_dir();
+    let dest_apprun = join_str(&dest, "AppRun");
+    let picked_abs = crate::rosemary_runtime::abs_path(picked);
+    let dest_abs = crate::rosemary_runtime::abs_path(&dest_apprun);
+    if picked_abs == dest_abs {
+        normalize(&dest_apprun)?;
+        return Ok(crate::rosemary_runtime::abs_path(&dest_apprun));
+    }
+    let source_dir = Path::new(&picked_abs)
+        .parent()
+        .ok_or_else(|| anyhow!("bundled Rosemary path has no parent directory: {picked}"))?;
+    if metadata_is_dir(&dest) {
+        remove_all_path(&dest).map_err(|e| anyhow!("remove old Rosemary build: {e}"))?;
+    }
+    let parent = Path::new(&dest)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(&cfg.install_dir).to_path_buf());
+    fs::create_dir_all(&parent)?;
+    let staging = unique_staging_path(&parent);
+    let _ = remove_all_path(&staging);
+    let copy_result: anyhow::Result<()> = (|| {
+        copy_tree(source_dir, Path::new(&staging))?;
+        let version_path = join_str(&staging, ".version");
+        fs::write(&version_path, format!("{}\n", cfg.rosemary_version))?;
+        set_permissions_mode(&version_path, 0o644)?;
+        normalize(&join_str(&staging, "AppRun"))?;
+        Ok(())
+    })();
+    if let Err(err) = copy_result {
+        let _ = remove_all_path(&staging);
+        return Err(err);
+    }
+    fs::rename(&staging, &dest).map_err(|e| anyhow!("install bundled Rosemary: {e}"))?;
+    normalize(&dest_apprun)?;
+    Ok(crate::rosemary_runtime::abs_path(&dest_apprun))
+}
+
+fn unique_staging_path(parent: &Path) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent
+        .join(format!(".tmp-rosemary-{}-{nanos}-{n}", std::process::id()))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = fs::read_link(&from)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &to)?;
+            #[cfg(not(unix))]
+            bail!("copying bundled Rosemary requires symlink support");
+        } else if file_type.is_dir() {
+            copy_tree(&from, &to)?;
+            fs::set_permissions(&to, meta.permissions())?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to)?;
+            fs::set_permissions(&to, meta.permissions())?;
+        } else {
+            bail!(
+                "unsupported file type in bundled Rosemary: {}",
+                from.display()
+            );
         }
-        Err(_) => return false,
     }
-    let version_path = join_str(&cfg.bundled_rosemary_dir(), ".version");
-    match fs::read(&version_path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == cfg.rosemary_version,
-        Err(_) => false,
-    }
+    Ok(())
 }
 
 /// Fetches and extracts the pinned Rosemary AppImage without FUSE.
@@ -454,7 +604,9 @@ fn check_build_tools() -> anyhow::Result<()> {
     if look_path("cargo").is_some() || look_path("nix").is_some() {
         return Ok(());
     }
-    bail!("building Rosemary needs Cargo (rustup) or Nix.\nInstall Rust from https://rustup.rs and try again")
+    bail!(
+        "building Rosemary needs Cargo (rustup) or Nix.\nInstall Rust from https://rustup.rs and try again"
+    )
 }
 
 fn prepare_source(cfg: &crate::config::Config, src: &str) -> anyhow::Result<()> {
@@ -746,6 +898,7 @@ fn remove_all_path(path: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
@@ -853,6 +1006,96 @@ mod tests {
         assert_eq!(choice.branch, "patched");
         assert!(choice.patched);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_installed_bundled() {
+        if !is_amd64() {
+            return;
+        }
+        let dir = temp_root("bundled-installed");
+        let bundle = dir.join("rosemary");
+        fs::create_dir_all(&bundle).expect("bundle dir");
+        write_exe(&bundle.join("AppRun"), 0o755);
+        fs::write(bundle.join(".version"), "0.5.0\n").expect(".version");
+        let mut cfg = cfg_for(&dir);
+        cfg.rosemary_version = "0.5.0".to_string();
+        let choice = plan(&cfg).expect("Plan");
+        assert_eq!(choice.branch, "bundled", "choice = {choice:?}");
+        assert!(!choice.patched);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_dir_finds_appimage_layout() {
+        let root = temp_root("shipped-layout");
+        let bin = root.join("usr").join("bin");
+        let shipped = root.join("usr").join("lib").join("runt").join("rosemary");
+        fs::create_dir_all(&bin).expect("bin dir");
+        fs::create_dir_all(&shipped).expect("shipped dir");
+        write_exe(&bin.join("runt"), 0o755);
+        write_exe(&shipped.join("AppRun"), 0o755);
+        let got = shipped_dir_from(&bin.join("runt"), None).expect("shipped dir");
+        let root = root.canonicalize().unwrap_or(root);
+        assert_eq!(
+            PathBuf::from(got),
+            root.join("usr").join("lib").join("runt").join("rosemary")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shipped_bundled_requires_matching_version() {
+        let dir = temp_root("shipped-version");
+        write_exe(&dir.join("AppRun"), 0o755);
+        fs::write(dir.join(".version"), "0.5.0\n").expect(".version");
+        let dir_s = dir.to_string_lossy().into_owned();
+        assert!(shipped_bundled_at(&dir_s, "0.5.0").is_some());
+        assert!(shipped_bundled_at(&dir_s, "0.6.0").is_none());
+        fs::remove_file(dir.join(".version")).expect("remove .version");
+        assert!(shipped_bundled_at(&dir_s, "0.5.0").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_bundled_copies_tree_to_stable_path() {
+        let shipped = temp_root("materialize-src");
+        fs::create_dir_all(shipped.join("bin")).expect("bin");
+        fs::create_dir_all(shipped.join("lib")).expect("lib");
+        write_exe(&shipped.join("bin").join("rosemary"), 0o755);
+        fs::write(shipped.join("lib").join("data"), b"payload").expect("data");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("bin/rosemary", shipped.join("AppRun")).expect("AppRun");
+        fs::write(shipped.join(".version"), "0.5.0\n").expect(".version");
+        let install = temp_root("materialize-install");
+        let mut cfg = cfg_for(&install);
+        cfg.rosemary_version = "0.5.0".to_string();
+        let picked = shipped.join("AppRun").to_string_lossy().into_owned();
+        let stable = materialize_bundled(&cfg, &picked).expect("materialize");
+        let dest = install.join("rosemary");
+        assert_eq!(PathBuf::from(&stable), dest.join("AppRun"));
+        assert!(dest.join("bin").join("rosemary").is_file());
+        assert_eq!(
+            fs::read(dest.join("lib").join("data")).expect("read data"),
+            b"payload"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join(".version"))
+                .expect("read .version")
+                .trim(),
+            "0.5.0"
+        );
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(dest.join("AppRun"))
+                .expect("AppRun metadata")
+                .file_type()
+                .is_symlink()
+        );
+        let again = materialize_bundled(&cfg, &stable).expect("materialize again");
+        assert_eq!(again, stable);
+        let _ = fs::remove_dir_all(&shipped);
+        let _ = fs::remove_dir_all(&install);
     }
 
     #[test]

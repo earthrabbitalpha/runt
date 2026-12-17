@@ -21,7 +21,7 @@ jobs:
               SUDO=
           fi
           $SUDO apt-get update
-          $SUDO apt-get install -y make build-essential shellcheck mold sccache curl pkg-config libgtk-4-dev libadwaita-1-dev
+          $SUDO apt-get install -y make build-essential shellcheck mold sccache curl pkg-config libgtk-4-dev libadwaita-1-dev squashfs-tools libglib2.0-bin libgdk-pixbuf-2.0-dev librsvg2-common gsettings-desktop-schemas
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --component rustfmt,clippy
           # scripts/fast-build.sh uses mold + sccache when present and
@@ -43,13 +43,13 @@ jobs:
         run: make build
 
       - name: Shell syntax
-        run: bash -n install.sh scripts/fast-build.sh
+        run: bash -n install.sh scripts/fast-build.sh scripts/build-appimage.sh
 
       - name: Shell lint
-        run: shellcheck install.sh scripts/fast-build.sh
+        run: shellcheck install.sh scripts/fast-build.sh scripts/build-appimage.sh
 
       - name: Release build and checksums
-        run: make dist
+        run: make dist appimage
 
       - name: Verify checksums
         run: cd dist && sha256sum -c SHA256SUMS

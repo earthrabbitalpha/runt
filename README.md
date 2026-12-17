@@ -25,8 +25,15 @@ Or build it yourself:
 make build    # produces build/runt
 make test     # run the test suite
 make ci       # format check + clippy + tests + build
+make appimage # x86-64 AppImage with stock Rosemary bundled -> dist/runt-linux-amd64.AppImage
 ./install.sh  # build a release binary and launch it
 ```
+
+`make appimage` produces a shareable `dist/runt-linux-amd64.AppImage` that
+includes the full stock Rosemary build, so Rosemary does not need a separate
+download. It does not include Roblox or Opiumware payloads; the app downloads
+those when you install. Building it needs `squashfs-tools`, `pkg-config`,
+`glib-compile-schemas`, gdk-pixbuf and the librsvg SVG loader on the host.
 
 You'll need a Linux machine with a GPU driver and a display (X11 or
 Wayland). x86-64 is the well-tested path; other architectures work if you

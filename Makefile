@@ -22,7 +22,7 @@ export RUNT_BUILD_DATE := $(DATE)
 
 FAST := ./scripts/fast-build.sh
 
-.PHONY: all build test vet fmt fmt-check ci install uninstall clean dist release
+.PHONY: all build test vet fmt fmt-check ci install uninstall clean dist appimage release
 
 all: build
 
@@ -46,9 +46,9 @@ fmt-check:
 # Local equivalent of the Ubuntu CI job. `make dist` + checksum
 # verification stay in CI only because they are slow.
 ci: fmt-check vet test build
-	bash -n install.sh scripts/fast-build.sh
+	bash -n install.sh scripts/fast-build.sh scripts/build-appimage.sh
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck install.sh scripts/fast-build.sh; \
+		shellcheck install.sh scripts/fast-build.sh scripts/build-appimage.sh; \
 	else \
 		echo "shellcheck not installed; skipping shell lint"; \
 	fi
@@ -79,4 +79,10 @@ dist:
 	install -Dm755 target/release/runt dist/$$asset; \
 	cd dist && sha256sum runt-linux-* > SHA256SUMS
 
-release: dist
+# Self-contained x86-64 AppImage: Runt + libraries + stock Rosemary.
+appimage:
+	mkdir -p dist
+	./scripts/build-appimage.sh dist/runt-linux-amd64.AppImage
+	@cd dist && sha256sum runt-linux-* > SHA256SUMS
+
+release: dist appimage

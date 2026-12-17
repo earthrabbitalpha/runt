@@ -9,7 +9,7 @@ members = ["crates/runt-core", "crates/runt-gui"]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/pettytheftcars/runt"
+repository = "https://github.com/earthrabbitalpha/runt"
 rust-version = "1.99"
 
 [workspace.dependencies]

@@ -13,7 +13,7 @@ use adw::prelude::*;
 use gtk4_layer_shell::LayerShell as _;
 use runt_core::config::Config;
 
-use crate::state::{drain_events, App, AppState, GuiEvent};
+use crate::state::{App, AppState, GuiEvent, drain_events};
 use crate::style;
 
 /// Sidebar groups: (caption, [(tab id, label, Lucide icon name)]).
@@ -254,7 +254,66 @@ struct NavGroup {
     indices: Vec<usize>,
 }
 
+/// Handle a browser `roblox-player://…` launch (`open` signal).
+/// Registered in `main`, before any window exists: with
+/// HANDLES_OPEN a cold launch emits `open` *instead of* `activate`,
+/// so routing this through `build` (activate-only) dropped
+/// browser launches made while Runt was closed. Builds the window
+/// on demand, then launches Opiumware in the linked place.
+pub fn handle_open(application: &adw::Application, files: &[gtk4::gio::File]) {
+    if APP.with(|cell| cell.borrow().is_none()) {
+        build(application);
+    }
+    let Some(app_open) = APP.with(|cell| cell.borrow().clone()) else {
+        return;
+    };
+    for file in files {
+        let uri = file.uri().to_string();
+        let Some(place_id) = runt_core::uri_handler::parse_place_id(&uri) else {
+            continue;
+        };
+        // First place link only.
+        app_open.window.present();
+        let cfg = app_open.cfg_snapshot();
+        match runt_core::launch::resolve(&cfg, "opiumware") {
+            Some(target) if target.installed(&cfg) => {
+                let prefix = if !target.prefix.is_empty() {
+                    target.prefix.clone()
+                } else {
+                    cfg.prefix_dir.clone()
+                };
+                if app_open.state.borrow().server_watch_enabled {
+                    app_open.start_server_watch(cfg.clone(), prefix);
+                }
+                app_open.log_local(&format!("Browser launch: place {place_id}"));
+                // Pass the browser's original URI through untouched:
+                // it carries the site-issued auth ticket the
+                // client's web-launch flow needs.
+                crate::backend::spawn_launch_with_args(&app_open, cfg, target, vec![uri]);
+            }
+            _ => app_open.log_local(
+                "! Received roblox-player link but Opiumware isn't installed \u{2014} open the Install tab",
+            ),
+        }
+        break;
+    }
+}
+
+// The running app instance, set by the first `build` call. GTK
+// signal handlers run on the main thread, so a thread-local
+// suffices. `handle_open` needs it because a cold browser launch
+// emits `open` without a prior `activate` (see `main`).
+thread_local! {
+    static APP: RefCell<Option<App>> = RefCell::new(None);
+}
+
 pub fn build(application: &adw::Application) {
+    // Idempotent: `activate` may follow an `open`-triggered build
+    // (and vice versa). A second call just re-presents the window.
+    if let Some(app) = APP.with(|cell| cell.borrow().clone()) {
+        app.window.present();
+        return;
+    }
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::PreferDark);
     style::apply();
 
@@ -275,6 +334,7 @@ pub fn build(application: &adw::Application) {
         busy: std::sync::Arc::new(AtomicBool::new(false)),
         sensitive: Rc::new(RefCell::new(Vec::new())),
     };
+    APP.with(|cell| *cell.borrow_mut() = Some(app.clone()));
 
     build_hud(&app);
     app.apply_present_mode();
@@ -305,53 +365,16 @@ pub fn build(application: &adw::Application) {
         let cfg = app.cfg_snapshot();
         std::thread::spawn(move || {
             let exe = std::env::current_exe().unwrap_or_default();
-            let _ = runt_core::uri_handler::register(&cfg, &exe.to_string_lossy());
+            let exec_path = runt_core::config::appimage_path()
+                .unwrap_or_else(|| exe.to_string_lossy().into_owned());
+            let _ = runt_core::uri_handler::register(&cfg, &exec_path);
         });
     }
 
-    // Browser launches arrive as `open` events carrying
-    // `roblox-player://…placeId=…` URIs (the running instance receives
-    // them from later invocations). Launch Opiumware in that place.
-    {
-        let app_open = app.clone();
-        application.connect_open(move |_application, files, _hint| {
-            for file in files {
-                let uri = file.uri().to_string();
-                let Some(place_id) = runt_core::uri_handler::parse_place_id(&uri) else {
-                    continue;
-                };
-                // First place link only.
-                app_open.window.present();
-                let cfg = app_open.cfg_snapshot();
-                match runt_core::launch::resolve(&cfg, "opiumware") {
-                    Some(target) if target.installed(&cfg) => {
-                        let prefix = if !target.prefix.is_empty() {
-                            target.prefix.clone()
-                        } else {
-                            cfg.prefix_dir.clone()
-                        };
-                        if app_open.state.borrow().server_watch_enabled {
-                            app_open.start_server_watch(cfg.clone(), prefix);
-                        }
-                        app_open.log_local(&format!("Browser launch: place {place_id}"));
-                        // Pass the browser's original URI through untouched:
-                        // it carries the site-issued auth ticket the
-                        // client's web-launch flow needs.
-                        crate::backend::spawn_launch_with_args(
-                            &app_open,
-                            cfg,
-                            target,
-                            vec![uri],
-                        );
-                    }
-                    _ => app_open.log_local(
-                        "! Received roblox-player link but Opiumware isn't installed \u{2014} open the Install tab",
-                    ),
-                }
-                break;
-            }
-        });
-    }
+    // Browser `roblox-player://` launches are handled by
+    // `handle_open`, registered in `main` (a cold HANDLES_OPEN
+    // launch emits `open` without `activate`, so the handler must
+    // exist before this window does).
 
     // Pages + stack (crossfaded page switches).
     let stack = gtk4::Stack::builder().hexpand(true).vexpand(true).build();

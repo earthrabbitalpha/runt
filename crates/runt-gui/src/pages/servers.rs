@@ -404,15 +404,18 @@ pub fn launch_with_place(app: &App, place_id: &str) {
     launch_join(app, place_id, "");
 }
 
-/// The Opiumware target whose prefix already has a running Roblox
-/// window, if any (the default `opiumware` prefix first, then named
+/// The target for `executor` whose prefix already has a running
+/// Roblox window, if any (the default prefix first, then named
 /// instances). Rejoin/Play must hand its deeplink to that window —
 /// Rosemary's LaunchServices hands the launch to the running instance —
 /// instead of cold-launching a second copy in the default prefix while
 /// e.g. a named-instance window is open.
-fn running_opiumware_target(cfg: &runt_core::config::Config) -> Option<runt_core::launch::Target> {
+fn running_target(
+    cfg: &runt_core::config::Config,
+    executor: &str,
+) -> Option<runt_core::launch::Target> {
     let mut candidates: Vec<(String, String)> = Vec::new();
-    if let Some(default) = runt_core::launch::resolve(cfg, "opiumware") {
+    if let Some(default) = runt_core::launch::resolve(cfg, executor) {
         let prefix = if !default.prefix.is_empty() {
             default.prefix.clone()
         } else {
@@ -421,10 +424,7 @@ fn running_opiumware_target(cfg: &runt_core::config::Config) -> Option<runt_core
         candidates.push((default.name.clone(), prefix));
     }
     for instance in runt_core::instances::load_instances(cfg) {
-        if instance.executor == "opiumware"
-            && instance.id != "opiumware"
-            && instance.id != "vanilla"
-        {
+        if instance.executor == executor && instance.id != "opiumware" && instance.id != "vanilla" {
             candidates.push((format!("runt-{}", instance.id), instance.prefix_dir));
         }
     }
@@ -438,50 +438,117 @@ fn running_opiumware_target(cfg: &runt_core::config::Config) -> Option<runt_core
     None
 }
 
+/// Any already-open Roblox window, Opiumware first, then vanilla.
+fn running_any_target(cfg: &runt_core::config::Config) -> Option<runt_core::launch::Target> {
+    running_target(cfg, "opiumware").or_else(|| running_target(cfg, "vanilla"))
+}
+
 /// Join a place (and a specific server instance when `job_id` is
 /// known) by handing the guest client a deeplink; see
 /// [`join_deeplink`]. An empty place is a plain cold launch.
 pub fn launch_join(app: &App, place_id: &str, job_id: &str) {
     let place_id = place_id.trim();
     let cfg = app.cfg_snapshot();
-    let running_target = running_opiumware_target(&cfg);
-    let already_running = running_target.is_some();
-    let target = running_target.or_else(|| runt_core::launch::resolve(&cfg, "opiumware"));
-    match target {
-        Some(target) if target.installed(&cfg) => {
-            if app.state.borrow().server_watch_enabled {
-                let prefix = if !target.prefix.is_empty() {
-                    target.prefix.clone()
-                } else {
-                    cfg.prefix_dir.clone()
-                };
-                app.start_server_watch(cfg.clone(), prefix);
-            }
-            if place_id.is_empty() {
-                crate::backend::spawn_launch_with_args(app, cfg, target, Vec::new());
-                return;
-            }
-            if already_running {
-                app.log_local(&format!(
-                    "Joining place {place_id} in the open Roblox window…"
-                ));
-            } else {
-                app.log_local(&format!("Joining place {place_id}…"));
-            }
-            crate::backend::spawn_launch_with_args(
-                app,
-                cfg,
-                target,
-                vec![join_deeplink(place_id, job_id)],
-            );
-        }
-        _ => {
-            app.log_local(
-                "! Roblox (Opiumware) isn't installed yet \u{2014} open the Install tab to install it.",
-            );
-            app.show_tab("install");
-        }
+    // A Roblox window is already open (either mode): hand the join to
+    // that window instead of asking or starting a second copy.
+    if let Some(target) = running_any_target(&cfg) {
+        launch_at(app, cfg, target, place_id, job_id, true);
+        return;
     }
+    if place_id.is_empty() {
+        // Plain launch (Play button): default Opiumware, no chooser.
+        match runt_core::launch::resolve(&cfg, "opiumware") {
+            Some(target) => launch_at(app, cfg, target, place_id, job_id, false),
+            None => not_installed(app, "Roblox (Opiumware)"),
+        }
+        return;
+    }
+    // Nothing open: let the user pick the mode instead of assuming.
+    present_mode_chooser(app, place_id.to_string(), job_id.to_string());
+}
+
+fn launch_at(
+    app: &App,
+    cfg: runt_core::config::Config,
+    target: runt_core::launch::Target,
+    place_id: &str,
+    job_id: &str,
+    already_running: bool,
+) {
+    if !target.installed(&cfg) {
+        not_installed(app, &target.display());
+        return;
+    }
+    if app.state.borrow().server_watch_enabled {
+        let prefix = if !target.prefix.is_empty() {
+            target.prefix.clone()
+        } else {
+            cfg.prefix_dir.clone()
+        };
+        app.start_server_watch(cfg.clone(), prefix);
+    }
+    if place_id.is_empty() {
+        crate::backend::spawn_launch_with_args(app, cfg, target, Vec::new());
+        return;
+    }
+    if already_running {
+        app.log_local(&format!(
+            "Joining place {place_id} in the open Roblox window…"
+        ));
+    } else {
+        app.log_local(&format!("Joining place {place_id}…"));
+    }
+    crate::backend::spawn_launch_with_args(app, cfg, target, vec![join_deeplink(place_id, job_id)]);
+}
+
+fn launch_into_mode(app: &App, query: &str, place_id: &str, job_id: &str) {
+    let cfg = app.cfg_snapshot();
+    match runt_core::launch::resolve(&cfg, query) {
+        Some(target) => launch_at(app, cfg, target, place_id, job_id, false),
+        None => not_installed(
+            app,
+            if query == "vanilla" {
+                "Roblox (Vanilla)"
+            } else {
+                "Roblox (Opiumware)"
+            },
+        ),
+    }
+}
+
+fn not_installed(app: &App, label: &str) {
+    app.log_local(&format!(
+        "! {label} isn't installed yet \u{2014} open the Install tab to install it."
+    ));
+    app.show_tab("install");
+}
+
+/// Ask Vanilla vs Opiumware before a cold join. Shown only when no
+/// Roblox window is open; a running window always wins (see
+/// `launch_join`).
+fn present_mode_chooser(app: &App, place_id: String, job_id: String) {
+    use adw::prelude::*;
+    let dialog = adw::AlertDialog::builder()
+        .heading("Open in which mode?")
+        .body(format!(
+            "Join place {place_id} in vanilla Roblox or with Opiumware?"
+        ))
+        .close_response("cancel")
+        .default_response("opiumware")
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("vanilla", "Vanilla");
+    dialog.add_response("opiumware", "Opiumware");
+    dialog.set_response_appearance("opiumware", adw::ResponseAppearance::Suggested);
+    let app_resp = app.clone();
+    let place_resp = place_id.clone();
+    let job_resp = job_id.clone();
+    dialog.connect_response(None, move |_, response| {
+        if response == "vanilla" || response == "opiumware" {
+            launch_into_mode(&app_resp, response, &place_resp, &job_resp);
+        }
+    });
+    dialog.present(Some(&app.window));
 }
 
 /// Launch the default Opiumware target with no place arguments.

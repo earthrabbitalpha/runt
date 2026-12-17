@@ -1,7 +1,8 @@
 # Releasing Runt
 
-This repository ships a Linux binary (`runt`, the GTK GUI) and a Nix
-package. Releases are built by CI on tags matching `v*`.
+This repository ships a Linux binary (`runt`, the GTK GUI), an x86-64
+AppImage with stock Rosemary bundled, and a Nix package. Releases are built
+by CI on tags matching `v*`.
 
 ## Release checklist
 
@@ -23,9 +24,9 @@ package. Releases are built by CI on tags matching `v*`.
 
    ```sh
    make ci
-   make dist
+   make dist appimage
    sha256sum -c dist/SHA256SUMS
-   bash -n install.sh
+   bash -n install.sh scripts/build-appimage.sh
    ```
 
 6. Commit and push the release preparation.
@@ -42,8 +43,11 @@ package. Releases are built by CI on tags matching `v*`.
 `v*` tag and:
 
 - builds `dist/runt-linux-<host-arch>` (`make dist` targets the runner's
-  architecture; cross-building the egui GUI needs a matching Rust target
-  and sysroot — build on the target arch for an arm64 asset)
+  architecture; cross-building the GUI needs a matching Rust target and
+  sysroot — build on the target arch for an arm64 asset)
+- builds `dist/runt-linux-amd64.AppImage` (`make appimage`), which bundles
+  the stock Rosemary build from the pinned upstream AppImage (SHA-256
+  checked) and no Roblox or executor payloads
 - writes `dist/SHA256SUMS`
 - creates or updates the release for the tag
 - uploads the binary asset(s) and the checksum file as release assets
@@ -59,13 +63,14 @@ The workflow publishes with the built-in `GITHUB_TOKEN`, which has
 If CI cannot publish, build locally and upload the files by hand:
 
 ```sh
-VERSION="$(git describe --tags --always)" make dist
+VERSION="$(git describe --tags --always)" make dist appimage
 cat dist/SHA256SUMS
 ```
 
 Upload:
 
 - `dist/runt-linux-amd64` (and/or `dist/runt-linux-arm64`)
+- `dist/runt-linux-amd64.AppImage`
 - `dist/SHA256SUMS`
 
 Users verify with:

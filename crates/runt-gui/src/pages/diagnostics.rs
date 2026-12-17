@@ -90,6 +90,10 @@ pub(crate) fn build_diagnostics_rows(cfg: &Config) -> Vec<(String, String)> {
 
     let bundled = PathBuf::from(cfg.bundled_rosemary_dir()).join("AppRun");
     rows.push(report_parts("Stock Rosemary", &bundled));
+    if let Some(shipped) = runt_core::rosemary::shipped_dir() {
+        let appimage_rosemary = PathBuf::from(shipped).join("AppRun");
+        rows.push(report_parts("AppImage Rosemary", &appimage_rosemary));
+    }
     let patched = PathBuf::from(cfg.patched_rosemary_path());
     rows.push(report_parts("Patched Rosemary", &patched));
 
@@ -120,6 +124,10 @@ pub(crate) fn build_rosemary_status(cfg: &Config) -> String {
     let mut lines = Vec::new();
     let bundled = PathBuf::from(cfg.bundled_rosemary_dir()).join("AppRun");
     lines.push(report_line("Bundled AppImage", &bundled));
+    if let Some(shipped) = runt_core::rosemary::shipped_dir() {
+        let appimage_rosemary = PathBuf::from(shipped).join("AppRun");
+        lines.push(report_line("AppImage Rosemary", &appimage_rosemary));
+    }
     let patched = PathBuf::from(cfg.patched_rosemary_path());
     lines.push(report_line("Patched build", &patched));
     match which("rosemary") {
