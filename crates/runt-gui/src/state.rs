@@ -243,6 +243,8 @@ pub struct AppState {
     pub game_settings: GameSettings,
     /// Most recent server sighting from the watcher (drives the HUD).
     pub last_server_info: Option<runt_core::serverwatch::ServerInfo>,
+    /// Executor/client id for the active server watch (e.g. "vanilla", "opiumware").
+    pub current_watch_executor: Option<String>,
     /// Floating ping HUD window and its label (built in window.rs).
     pub hud_window: Option<gtk4::Window>,
     pub hud_ping_label: Option<gtk4::Label>,
@@ -321,6 +323,7 @@ impl AppState {
             log_line_count: 0,
             step_stack: Vec::new(),
             last_server_info: None,
+            current_watch_executor: None,
             hud_window: None,
             hud_ping_label: None,
             hud_last_update: None,
@@ -835,8 +838,10 @@ impl App {
     /// is a no-op when the presence is already up. GTK thread only.
     fn replay_discord_join(&self, tx: &std::sync::mpsc::Sender<runt_core::discord_rpc::Command>) {
         if let Some(info) = self.state.borrow().last_server_info.clone() {
+            let executor = self.state.borrow().current_watch_executor.clone();
             let _ = tx.send(runt_core::discord_rpc::Command::Join(discord_join_info(
                 &info,
+                executor.as_deref(),
             )));
         }
     }
@@ -851,10 +856,14 @@ impl App {
 
     /// Start (or restart) the server-watch thread for `prefix_dir`.
     /// Any previous watcher is cancelled first. GTK thread only.
-    pub fn start_server_watch(&self, cfg: Config, prefix_dir: String) {
+    pub fn start_server_watch(&self, cfg: Config, prefix_dir: String, executor: Option<String>) {
         self.clear_discord_rpc();
         if let Some(previous) = self.state.borrow().serverwatch_cancel.clone() {
             previous.store(true, Ordering::SeqCst);
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.current_watch_executor = executor.clone();
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let tx = self.events_tx.clone();
@@ -881,6 +890,7 @@ impl App {
         if let Some(cancel) = self.state.borrow().serverwatch_cancel.clone() {
             cancel.store(true, Ordering::SeqCst);
         }
+        self.state.borrow_mut().current_watch_executor = None;
     }
 
     /// Reload the instance registry from core into state. GTK thread only;
@@ -906,6 +916,7 @@ impl App {
 /// Map a watcher sighting onto the RPC service's join record.
 fn discord_join_info(
     info: &runt_core::serverwatch::ServerInfo,
+    executor: Option<&str>,
 ) -> runt_core::discord_rpc::JoinInfo {
     runt_core::discord_rpc::JoinInfo {
         place_id: info.place_id.clone(),
@@ -915,6 +926,7 @@ fn discord_join_info(
         city: info.city.clone(),
         country: info.country.clone(),
         ping_ms: info.ping_ms,
+        executor: executor.unwrap_or("").to_string(),
     }
 }
 
@@ -1007,9 +1019,11 @@ pub fn drain_events(app: &App, rx: &Receiver<GuiEvent>) {
             }
             GuiEvent::ServerInfo(info) => {
                 let tx = app.state.borrow().discord_rpc_tx.clone();
+                let executor = app.state.borrow().current_watch_executor.clone();
                 if let Some(tx) = tx {
                     let _ = tx.send(runt_core::discord_rpc::Command::Join(discord_join_info(
                         &info,
+                        executor.as_deref(),
                     )));
                 }
                 app.state.borrow_mut().last_server_info = Some(info);

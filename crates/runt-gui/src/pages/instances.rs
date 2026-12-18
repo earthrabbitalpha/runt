@@ -142,10 +142,15 @@ fn instance_row(
             } else {
                 target_prefix_fallback(app)
             };
+            let executor = instance.executor.clone();
             launch.connect_clicked(move |_| {
                 let cfg = app_launch.cfg_snapshot();
                 if app_launch.state.borrow().server_watch_enabled {
-                    app_launch.start_server_watch(cfg.clone(), prefix.clone());
+                    app_launch.start_server_watch(
+                        cfg.clone(),
+                        prefix.clone(),
+                        Some(executor.clone()),
+                    );
                 }
                 crate::backend::spawn_launch_with_args(
                     &app_launch,

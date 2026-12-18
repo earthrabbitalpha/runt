@@ -283,7 +283,7 @@ pub fn handle_open(application: &adw::Application, files: &[gtk4::gio::File]) {
                     cfg.prefix_dir.clone()
                 };
                 if app_open.state.borrow().server_watch_enabled {
-                    app_open.start_server_watch(cfg.clone(), prefix);
+                    app_open.start_server_watch(cfg.clone(), prefix, Some("opiumware".to_string()));
                 }
                 app_open.log_local(&format!("Browser launch: place {place_id}"));
                 // Pass the browser's original URI through untouched:
@@ -353,7 +353,7 @@ pub fn build(application: &adw::Application) {
                 } else {
                     cfg.prefix_dir.clone()
                 };
-                app.start_server_watch(cfg, prefix);
+                app.start_server_watch(cfg, prefix, Some("opiumware".to_string()));
             }
         }
     }

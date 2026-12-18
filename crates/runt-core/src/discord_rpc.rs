@@ -113,6 +113,8 @@ pub struct JoinInfo {
     pub city: Option<String>,
     pub country: Option<String>,
     pub ping_ms: Option<u128>,
+    /// Which executor/client launched this session (e.g. "vanilla", "opiumware").
+    pub executor: String,
 }
 
 impl JoinInfo {
@@ -239,6 +241,9 @@ impl Source {
             }
             if join.ping_ms.is_some() {
                 self.join.ping_ms = join.ping_ms;
+            }
+            if !join.executor.is_empty() {
+                self.join.executor = join.executor.clone();
             }
             return JoinOutcome::Applied {
                 changed: self.join != before,
@@ -604,6 +609,12 @@ fn render_template(template: &str, source: &Source, settings: &RpcSettings) -> S
         Some(ms) => format!("~{ms} ms"),
         None => String::new(),
     };
+    let executor_label = match source.join.executor.as_str() {
+        "opiumware" => "Opiumware".to_string(),
+        "vanilla" => "Vanilla".to_string(),
+        other if other.is_empty() => String::new(),
+        other => other.to_string(),
+    };
     let values: Vec<(&str, String)> = vec![
         (
             "game",
@@ -620,6 +631,9 @@ fn render_template(template: &str, source: &Source, settings: &RpcSettings) -> S
         ("job", source.join.job_id.clone()),
         ("title", TITLE.to_string()),
         ("platform", "Linux".to_string()),
+        ("executor", executor_label.clone()),
+        ("client", executor_label.clone()),
+        ("executor_name", executor_label.clone()),
         ("app_id", settings.effective_client_id().to_string()),
         ("client_id", settings.effective_client_id().to_string()),
         ("icon", source.icon_url.clone().unwrap_or_default()),
@@ -1132,6 +1146,7 @@ mod tests {
                 city: Some("Amsterdam".to_string()),
                 country: Some("Netherlands".to_string()),
                 ping_ms: Some(42),
+                executor: String::new(),
             },
             game_name: game_name.map(str::to_string),
             universe_id: None,
@@ -1702,6 +1717,7 @@ mod tests {
             city: Some("Amsterdam".to_string()),
             country: Some("Netherlands".to_string()),
             ping_ms: Some(42),
+            executor: String::new(),
         }))
         .unwrap();
 

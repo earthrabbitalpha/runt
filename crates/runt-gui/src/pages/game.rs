@@ -377,10 +377,10 @@ pub fn build(app: &App) -> gtk4::Widget {
     ));
     outer.append(&rpc_card);
     outer.append(&widgets::muted_label(
-        "Placeholders: {title} {platform} {app_id} {game} {place_id} {place} \
+        "Placeholders: {title} {platform} {executor} {client} {app_id} {game} {place_id} {place} \
          {job_id} {job} {universe_id} {location} {city} {country} {ping} \
          {server} {ip} {user_id} {username} {display_name} {elapsed} \
-         {icon} {game_icon} {avatar} {user_avatar}. Using your own Discord \
+         {icon} {game_icon} {avatar} {user_avatar}. {executor} is the launcher/client (Vanilla or Opiumware). Using your own Discord \
          application's \
          id shows its name and artwork instead of Roblox's. Presence is \
          local IPC to your Discord client only.",

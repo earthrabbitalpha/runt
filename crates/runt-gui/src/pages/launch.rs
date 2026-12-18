@@ -61,7 +61,16 @@ fn target_row(app: &App, target: &runt_core::launch::Target) -> gtk4::ListBoxRow
     launch.connect_clicked(move |_| {
         let cfg = app_launch.cfg_snapshot();
         if app_launch.state.borrow().server_watch_enabled {
-            app_launch.start_server_watch(cfg.clone(), target_prefix(&cfg, &target_launch));
+            let executor = if target_launch.name.contains("vanilla") {
+                "vanilla"
+            } else {
+                "opiumware"
+            };
+            app_launch.start_server_watch(
+                cfg.clone(),
+                target_prefix(&cfg, &target_launch),
+                Some(executor.to_string()),
+            );
         }
         let target = target_launch.clone();
         app_launch.spawn_result("Launch", move |gui| {
@@ -79,7 +88,16 @@ fn target_row(app: &App, target: &runt_core::launch::Target) -> gtk4::ListBoxRow
     diagnostic.connect_clicked(move |_| {
         let cfg = app_diag.cfg_snapshot();
         if app_diag.state.borrow().server_watch_enabled {
-            app_diag.start_server_watch(cfg.clone(), target_prefix(&cfg, &target_diag));
+            let executor = if target_diag.name.contains("vanilla") {
+                "vanilla"
+            } else {
+                "opiumware"
+            };
+            app_diag.start_server_watch(
+                cfg.clone(),
+                target_prefix(&cfg, &target_diag),
+                Some(executor.to_string()),
+            );
         }
         let name = name.clone();
         app_diag.spawn_result("Diagnostic launch", move |gui| {

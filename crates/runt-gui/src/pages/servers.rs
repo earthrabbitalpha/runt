@@ -485,7 +485,12 @@ fn launch_at(
         } else {
             cfg.prefix_dir.clone()
         };
-        app.start_server_watch(cfg.clone(), prefix);
+        let executor = if target.name.contains("vanilla") {
+            "vanilla"
+        } else {
+            "opiumware"
+        };
+        app.start_server_watch(cfg.clone(), prefix, Some(executor.to_string()));
     }
     if place_id.is_empty() {
         crate::backend::spawn_launch_with_args(app, cfg, target, Vec::new());
