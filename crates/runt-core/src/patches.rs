@@ -108,10 +108,6 @@ static PATCHES: &[(&str, &str)] = &[
         include_str!("../../../patches/rosemary-kern-not-supported.patch"),
     ),
     (
-        "rosemary-metal-present-after-minimum-duration.patch",
-        include_str!("../../../patches/rosemary-metal-present-after-minimum-duration.patch"),
-    ),
-    (
         "rosemary-near-image-placement.patch",
         include_str!("../../../patches/rosemary-near-image-placement.patch"),
     ),
