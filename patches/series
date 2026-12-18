@@ -38,3 +38,4 @@ rosemary-kern-not-supported.patch
 rosemary-thread-suspend-trace.patch
 rosemary-thread-suspend-blocked-signal.patch
 rosemary-render-scale.patch
+rosemary-metal-present-after-minimum-duration.patch

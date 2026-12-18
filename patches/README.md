@@ -64,6 +64,7 @@ against that commit. Override it with `--rosemary-ref` when rebasing.
 | `rosemary-websockets.patch` | Darwin's `F_SETNOSIGPIPE` / `F_GETNOSIGPIPE` fileglob behaviour, including pipes. This gets `WebSocket.connect` past `SelectInterruptPipe::init()`. |
 | `rosemary-copyfile.patch` | `copyfile_state_alloc`, `copyfile_state_free`, `copyfile_state_get` and `fcopyfile` shims. Copies data, mode and times, reports `COPYFILE_STATE_COPIED`, and falls back from clone requests. This closes the last imports in `libOpiumware.dylib` and the UI. |
 | `rosemary-render-scale.patch` | `ROSEMARY_RENDER_SCALE` (fraction like `0.67`) scales the CALayer `contentsScale` getter so the guest sizes its render targets smaller itself; the presenter blits back up, with `ROSEMARY_PRESENT_FILTER=nearest` selecting nearest-neighbour instead of the default linear filter. |
+| `rosemary-metal-present-after-minimum-duration.patch` | `-[MTLCommandBuffer presentDrawable:afterMinimumDuration:]` on both the Vulkan-backed and native command-buffer classes, forwarding to the untimed present like `presentDrawable:atTime:`. Without it, clients that take the frame-pacing present path (Roblox 0.749) die on an unrecognized selector about two seconds after launch. |
 
 ## Testing
 
