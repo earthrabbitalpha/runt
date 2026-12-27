@@ -18,6 +18,7 @@ rosemary-applicationservices-accessibility.patch
 rosemary-coreservices-systemconfig.patch
 rosemary-carbon-hotkeys.patch
 rosemary-corevideo-metal.patch
+rosemary-metal-present-after-minimum-duration.patch
 rosemary-darwin-fs.patch
 rosemary-webkit-tauri.patch
 rosemary-webkit-media-autoplay.patch

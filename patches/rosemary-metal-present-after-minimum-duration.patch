@@ -1,0 +1,33 @@
+diff --git a/crates/metal/src/encoder/command_buffer.rs b/crates/metal/src/encoder/command_buffer.rs
+index 95181bd..851962e 100644
+--- a/crates/metal/src/encoder/command_buffer.rs
++++ b/crates/metal/src/encoder/command_buffer.rs
+@@ -486,6 +486,16 @@ pub(super) unsafe extern "C" fn present_drawable_at_time(
+     unsafe { present_drawable(receiver, sel, drawable) }
+ }
+ 
++pub(super) unsafe extern "C" fn present_drawable_after_minimum_duration(
++    receiver: Id,
++    sel: Sel,
++    drawable: Id,
++    _duration: f64,
++) {
++    // SAFETY: forwards to the untimed form; the runtime presents immediately.
++    unsafe { present_drawable(receiver, sel, drawable) }
++}
++
+ /// `-encodeSignalEvent:value:`: the event reaches `value` once everything
+ /// encoded before it has completed.
+ pub(super) unsafe extern "C" fn encode_signal_event(
+diff --git a/crates/metal/src/encoder/mod.rs b/crates/metal/src/encoder/mod.rs
+index a00126e..2919e56 100644
+--- a/crates/metal/src/encoder/mod.rs
++++ b/crates/metal/src/encoder/mod.rs
+@@ -770,6 +770,7 @@ pub(crate) fn install() {
+         "enqueue" => enqueue, c"v16@0:8";
+         "presentDrawable:" => present_drawable, c"v24@0:8@16";
+         "presentDrawable:atTime:" => present_drawable_at_time, c"v32@0:8@16d24";
++        "presentDrawable:afterMinimumDuration:" => present_drawable_after_minimum_duration, c"v32@0:8@16d24";
+         "setLabel:" => crate::no_op, c"v24@0:8@16";
+         "pushDebugGroup:" => crate::no_op, c"v24@0:8@16";
+         "popDebugGroup" => crate::no_op, c"v16@0:8";
