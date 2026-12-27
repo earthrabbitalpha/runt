@@ -712,7 +712,7 @@ fn git_apply_once(src: &str, patch: &[u8], args: &[&str]) -> (bool, String) {
 fn build_source(src: &str) -> anyhow::Result<String> {
     let mut cargo_err: Option<anyhow::Error> = None;
     if look_path("cargo").is_some() {
-        match run(src, "cargo", &["build", "--release", "--bin", "rosemary"]) {
+        match run_cargo_release(src, "rosemary") {
             Err(e) => cargo_err = Some(e),
             Ok(()) => {
                 let candidates = [
@@ -746,6 +746,46 @@ fn build_source(src: &str) -> anyhow::Result<String> {
     // Nix fallback. build_with_nix is also used when a Cargo build succeeded
     // but could not find its runtime libraries; see `build`.
     build_with_nix(src, cargo_err)
+}
+
+/// Run `cargo build --release --bin <bin>` with fast-build tools when
+/// available (sccache wrapper, mold linker via clang), mirroring Runt's own
+/// fast-build path. Existing env vars win so user/Nix choices are preserved.
+fn run_cargo_release(dir: &str, bin: &str) -> anyhow::Result<()> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["build", "--release", "--bin", bin]);
+    if !dir.is_empty() {
+        cmd.current_dir(dir);
+    }
+    if std::env::var_os("RUSTC_WRAPPER").is_none() && look_path("sccache").is_some() {
+        cmd.env("RUSTC_WRAPPER", "sccache");
+    }
+    let linker_key = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER";
+    let rustflags_key = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS";
+    if std::env::var_os(linker_key).is_none()
+        && std::env::var_os("CARGO_ENCODED_RUSTFLAGS").is_none()
+        && std::env::var_os("RUSTFLAGS").is_none()
+        && std::env::var_os(rustflags_key).is_none()
+        && look_path("clang").is_some()
+        && look_path("mold").is_some()
+    {
+        cmd.env(linker_key, "clang");
+        cmd.env(rustflags_key, "-C link-arg=-fuse-ld=mold");
+    }
+    let args_joined = format!("build --release --bin {bin}");
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let mut combined = out.stdout;
+            combined.extend_from_slice(&out.stderr);
+            let text = String::from_utf8_lossy(&combined).trim().to_string();
+            if !text.is_empty() {
+                bail!("cargo {args_joined}: {}\n{text}", out.status);
+            }
+            bail!("cargo {args_joined}: {}", out.status)
+        }
+        Err(e) => bail!("cargo {args_joined}: {e}"),
+    }
 }
 
 /// Builds Rosemary through the flake, which adds the dlopen'd runtime
