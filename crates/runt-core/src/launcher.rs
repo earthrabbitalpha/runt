@@ -94,6 +94,11 @@ export ROSEMARY_MENU
 # own Ctrl bindings still work. Do not set ROSEMARY_COMMAND_KEY or
 # ROSEMARY_SWAP_CTRL_CMD here: either one overrides this shorthand.
 export ROSEMARY_CONTROL_EDIT_KEYS="${ROSEMARY_CONTROL_EDIT_KEYS:-1}"
+
+# WebKitGTK's DMA-BUF renderer can fail to create a GBM/EGL display inside
+# Rosemary's runtime (the web process aborts and embedded pages like Roblox
+# login captchas never appear). Disable it by default; set to 0 to opt in.
+export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
 "#,
     );
     if spec.mode == Mode::Roblox {
