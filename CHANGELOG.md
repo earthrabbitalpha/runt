@@ -17,11 +17,11 @@ All notable changes to Runt are documented here.
 
 ### Changed
 
-- Opiumware Roblox pin bumped to 0.749.0.7491426
-  (`version-b1d67a8b6a484cff`, SHA-256 `f1840283…`). With the current pinned
-  Opiumware payload this build opens the executor listener, but script
-  execution goes nowhere (see `docs/maintainers/compatibility.md`); the
-  payload pins and injection verification still need re-checking.
+- Opiumware Roblox pin bumped to `version-946bb971ab374656`
+  (SHA-256 `20cf49ec…`), matching the vendor install script, along with the
+  updated DYLIB and UI payload pins and checksums. Injection verification:
+  `libmimalloc.3.dylib` has 3230 bytes of header padding (88 needed).
+  Runtime script execution on this build still needs a graphical check.
 
 ## 0.1.0 - 2026-12-12
 

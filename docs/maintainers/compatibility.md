@@ -1,11 +1,14 @@
 ## Current compatibility state (as of 2026-12)
 
-> Pin note (2026-12-15): the default client pin in `config.rs` is now
-> 0.749.0.7491426 (`version-b1d67a8b6a484cff`, SHA-256 `f1840283…`). The
-> executor results below were measured on 0.748.0.7481526; on 0.749 the
-> 8390 listener opens and leave→rejoin survives, but script execution does
-> not complete with the current payload (see below). Re-check the payload
-> pins and re-run injection verification before treating this as supported.
+> Pin note (2026-12-27): the default client pin in `config.rs` is now
+> `version-946bb971ab374656` (SHA-256 `20cf49ec…`), matching the vendor
+> install script's updated DYLIB and UI payloads. Its `libmimalloc.3.dylib`
+> has 3230 bytes of header padding (88 needed for `LC_LOAD_DYLIB`), so the
+> Mach-O patch applies; runtime script execution on this build still needs
+> a graphical check. Previously the pin was 0.749.0.7491426
+> (`version-b1d67a8b6a484cff`, SHA-256 `f1840283…`), where the 8390 listener
+> opened and leave→rejoin survived, but script execution did not complete
+> with the then-current payload (see below).
 
 The executor results below were measured with the current Opiumware v3 payload
 on the 0.748.0.7481526 client, which remains the default pin: it follows the

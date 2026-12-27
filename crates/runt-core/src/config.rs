@@ -21,9 +21,9 @@ pub const DEFAULT_ROSEMARY_REF: &str = "119d8950c2b66a16b1a23a53c400736e70adf77d
 /// payload supports. Keep this in sync with the payload pins below.
 /// "latest" (or an empty version) asks the deployment API for the current
 /// production build instead.
-pub const DEFAULT_ROBLOX_VERSION: &str = "version-b1d67a8b6a484cff";
+pub const DEFAULT_ROBLOX_VERSION: &str = "version-946bb971ab374656";
 pub const DEFAULT_ROBLOX_SHA256: &str =
-    "f184028330b8f6c3069f1845a7bb7beace251c92119fdce32a48b400421c4444";
+    "20cf49ecc68ce9b2da699ce5397d67076bd9ab2c7c220e5f3c4189edd6d79396";
 
 /// DefaultOpiumwareScriptURL is the vendor installer script whose DYLIB,
 /// RESOURCES and UI assignments are resolved first at install time. The
@@ -33,18 +33,18 @@ pub const DEFAULT_OPIUMWARE_SCRIPT_URL: &str =
     "https://gitlab.com/norbyv1/opiumware/-/raw/main/inst";
 
 pub const DEFAULT_DYLIB_URL: &str =
-    "https://anc4cpypjs.ufs.sh/f/fuloy9zwEAJtxFuvHNDiF4187wD6KvCZ2GAUsWXablo5SrcI";
+    "https://06adh2cq3g.ufs.sh/f/NVVNVT2YYGTK5JemwYsuFjHVbtDxoCnw6EePva9lUOB7Y1RS";
 pub const DEFAULT_RESOURCES_URL: &str =
     "https://anc4cpypjs.ufs.sh/f/fuloy9zwEAJtQbxnAk8GTUDFJnlqKox6tcMpYmEC9ueXfjaP";
 pub const DEFAULT_UI_URL: &str =
-    "https://anc4cpypjs.ufs.sh/f/fuloy9zwEAJtvE7eVgbncYl7dhxBGyMKF3U4o50piQgtJDnX";
+    "https://anc4cpypjs.ufs.sh/f/fuloy9zwEAJtL553jRIkdGicfxtsumhQ56w12NSHE4g9JTDC";
 
 pub const DEFAULT_DYLIB_SHA256: &str =
-    "5d7cbb558146363282ea2737a47a69c719ae0f97ce81c59b4093a6f9e3c21959";
+    "d30319a57c5f1846fdd30e0af400c786b9b38ba65edbb9861eefae23a359ed09";
 pub const DEFAULT_RESOURCES_SHA256: &str =
     "9ccaeefbe948d37ac1ac3afb609835a1606cfefa94bc82dc41553a4d81d61fab";
 pub const DEFAULT_UI_SHA256: &str =
-    "27f62bf2953b3548aa324d3275050069353cb753ad8f6c841b15c96ea6f21b4c";
+    "12214e49d6053a175911a59b4756ab036c9c8c0cfbc09617b896c6171f7e832a";
 pub const DEFAULT_APP_IMAGE_SHA256: &str =
     "04fbdae4d1052e2a65fa9442ded5117542da48a6022c36dd5c65e459c3adf108";
 /// Alias for [`DEFAULT_APP_IMAGE_SHA256`] (Go: `DefaultAppImageSHA256`).

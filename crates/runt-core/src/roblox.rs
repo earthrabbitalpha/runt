@@ -534,8 +534,8 @@ mod tests {
         }
     }
 
-    const DEFAULT_VERSION: &str = "version-b1d67a8b6a484cff";
-    const DEFAULT_SHA: &str = "f184028330b8f6c3069f1845a7bb7beace251c92119fdce32a48b400421c4444";
+    const DEFAULT_VERSION: &str = "version-946bb971ab374656";
+    const DEFAULT_SHA: &str = "20cf49ecc68ce9b2da699ce5397d67076bd9ab2c7c220e5f3c4189edd6d79396";
 
     #[test]
     fn vanilla_config_uses_latest_without_explicit_version() {
@@ -616,7 +616,7 @@ mod tests {
         );
         assert_eq!(
             archive_url(DEFAULT_VERSION),
-            "https://setup.rbxcdn.com/mac/version-b1d67a8b6a484cff-RobloxPlayer.zip"
+            "https://setup.rbxcdn.com/mac/version-946bb971ab374656-RobloxPlayer.zip"
         );
     }
 
